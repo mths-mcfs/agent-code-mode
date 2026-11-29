@@ -372,8 +372,7 @@ function overridesTable(overrides: readonly (readonly [string, unknown])[]): Tom
 }
 
 const SANDBOX_MODES: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'];
-/** Strictest first. */
-export const APPROVALS: readonly ApprovalPolicy[] = ['untrusted', 'on-failure', 'on-request', 'never'];
+const APPROVALS: readonly ApprovalPolicy[] = ['untrusted', 'on-failure', 'on-request', 'never'];
 const VALUE_OPTIONS = new Set(['-c', '--config', '-p', '--profile', '-a', '--ask-for-approval', '-s', '--sandbox', '-m', '--model', '-C', '--cd', '-i', '--image', '--enable', '--disable', '--local-provider', '--add-dir', '--output-schema', '-o', '--output-last-message', '--color']);
 
 /** Change approvals, trust or which config and rules load (Codex 0.169 `shared_options.rs`, `exec/src/cli.rs`). */
@@ -762,8 +761,7 @@ export function loadCodexConfig(cwd: string, io: ConfigIo): CodexConfig {
     throw new ConfigError('permission profiles (`default_permissions`, `[permissions]`) are not supported');
   }
 
-  // Codex defaults to workspace-write when the cwd's project has a trust decision (config_toml.rs `resolved_sandbox_mode`).
-  let sandboxMode: SandboxMode = decide(absCwd) === undefined ? 'read-only' : 'workspace-write';
+  let sandboxMode: SandboxMode = 'read-only';
   const cfgSandbox = own(merged, 'sandbox_mode');
   if (cfgSandbox !== undefined) {
     if (!isSandboxMode(cfgSandbox)) throw new ConfigError(`invalid sandbox_mode ${JSON.stringify(cfgSandbox)}`);

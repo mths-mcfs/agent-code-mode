@@ -491,27 +491,25 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     expect((await policyOf(req, ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ mode: 'sandbox', readOnly: true });
   });
 
-  it('treats the approval policy as unknown when the turn narrows the sandbox', async () => {
-    const trustedWs = `[projects."${WS}"]\ntrust_level = "trusted"\n`;
-    const decide = async (config: string, sandboxMode?: string, files: Record<string, string> = {}) => {
-      const a = adapter({ '/home/u/.codex/config.toml': config, ...files });
+  it('treats the approval policy as untrusted when the turn narrows the sandbox', async () => {
+    const decide = async (config: string, sandboxMode?: string, argv = ['codex']) => {
+      const a = adapter({ '/home/u/.codex/config.toml': config }, { argv });
       const c = ctx(sandboxMode === undefined ? {} : { sandboxMode });
       const p = await policyOf(a, c);
       const kinds = [bash('python3 -c "print(6*7)"'), write(path.join(WS, 'a.ts'), null, 'x\n')].map((call) => a.checkStatic(call, c, p).kind);
-      return { approval: p.payload.approvalPolicy, permissionMode: p.payload.permissionMode, kinds };
+      return { approval: p.payload.approvalPolicy, permissionMode: p.payload.permissionMode, containment: p.bashContainment.mode, kinds };
     };
-    const full = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
     const strict = { approval: 'untrusted', permissionMode: 'default', kinds: ['ask', 'ask'] };
-    for (const narrower of ['read-only', 'workspace-write']) expect(await decide(full, narrower), narrower).toEqual(strict);
-    for (const same of ['danger-full-access', undefined]) expect(await decide(full, same), String(same)).toEqual({ approval: 'never', permissionMode: 'bypassPermissions', kinds: ['allow', 'allow'] });
-    // With no sandbox_mode, a project with a trust decision runs workspace-write, as in Codex.
-    expect(await decide(`approval_policy = "never"\n${trustedWs}`, 'read-only')).toEqual(strict);
-    expect(await decide(`approval_policy = "never"\n${trustedWs}`, 'workspace-write')).toEqual({ approval: 'never', permissionMode: 'bypassPermissions', kinds: ['allow', 'allow'] });
-    // Requirements that allow one policy leave nothing unknown, and hooks see it.
-    const pinned = { '/etc/codex/requirements.toml': 'allowed_approval_policies = ["never"]\n', ...managed([{ hooks: [{ type: 'command', command: hooks.record }] }]) };
-    expect(await decide(full, 'read-only', pinned)).toMatchObject({ approval: 'never', permissionMode: 'bypassPermissions' });
-    await authorize(adapter({ '/home/u/.codex/config.toml': full, ...pinned }), bash('ls'), ctx({ sandboxMode: 'read-only' }));
-    expect(JSON.parse(readFileSync(path.join(tmp, 'stdin.json'), 'utf8'))).toMatchObject({ permission_mode: 'bypassPermissions' });
+    const full = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
+    for (const narrower of ['read-only', 'workspace-write']) expect(await decide(full, narrower), narrower).toMatchObject(strict);
+    for (const same of ['danger-full-access', undefined]) expect(await decide(full, same), String(same)).toEqual({ approval: 'never', permissionMode: 'bypassPermissions', containment: 'none', kinds: ['allow', 'allow'] });
+    // Without sandbox_mode the session's own mode is unknown, so any turn short of full access counts as narrowed.
+    const unset = 'approval_policy = "never"\n';
+    for (const turn of ['read-only', 'workspace-write']) expect(await decide(unset, turn), turn).toMatchObject(strict);
+    expect(await decide(unset, 'danger-full-access')).toMatchObject({ approval: 'never', containment: 'sandbox' });
+    expect(await decide(unset)).toMatchObject({ approval: 'never', containment: 'sandbox' });
+    // `codex exec` runs its one turn with the command line's approval policy.
+    expect(await decide('', 'read-only', ['codex', 'exec'])).toMatchObject({ approval: 'never', kinds: ['allow', 'deny'] });
   });
 
   it('fails the load when a listed rule file disappears', async () => {

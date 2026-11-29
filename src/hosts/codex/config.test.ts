@@ -42,7 +42,7 @@ describe.runIf(posix)('loadCodexConfig', () => {
       dirs: ['/repo/.git'],
     });
     const c = loadCodexConfig('/repo', io);
-    expect(c.sandboxMode).toBe('workspace-write');
+    expect(c.sandboxMode).toBe('read-only');
     expect(c.untrustedProjectFolders).toEqual(['/repo/.codex']);
     expect(ruleFiles(c, io)).toEqual([]);
   });
