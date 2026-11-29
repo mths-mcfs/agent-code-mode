@@ -283,6 +283,8 @@ function exactRuleWords(analysis: BashAnalysis): { words: string[] } | { why: st
     words.push(value);
     const eq = value.indexOf('=');
     if (eq !== -1) words.push(...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
+    // A short option takes its argument glued on (`sort -o.env`), after any other short options (`-ro.env`).
+    else if (/^-[^-]/.test(value)) for (let i = 2; i < value.length; i++) words.push(value.slice(i));
   }
   return { words };
 }
@@ -374,6 +376,11 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
     if (anchors.some((a) => isInsidePath(a, posix))) return true;
     return glob && policy.workingDirs.some((d) => isInsidePath(d, posix));
   };
+  const entryMayBeCritical = (dir: string): boolean => {
+    const posix = toPosixPath(dir).replace(/\/+$/, '') || '/';
+    if (posix === '/' || MOUNTED_DRIVE.test(`${posix}/entry`)) return true;
+    return [policy.home, ...anchors].some((a) => toPosixPath(a) !== posix && isInsidePath(toPosixPath(a), posix));
+  };
   for (const removal of analysis.removals) {
     for (const target of removal.targets) {
       if (target.value === undefined) {
@@ -387,7 +394,12 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
         const stars = segments.filter((seg) => /[*?[]/.test(seg));
         if (stars.length > 1) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
         const at = segments.findIndex((seg) => seg === '*');
-        if (at === -1) continue;
+        if (at === -1) {
+          // A pattern such as `/[e]tc` or `/mnt/d[a]ta` names some entry of the directory before it.
+          const parent = segments.slice(0, segments.findIndex((seg) => /[*?[]/.test(seg))).join('/') || (value.startsWith('/') ? '/' : '.');
+          if (entryMayBeCritical(resolveCommandPath(parent, cwd, policy.home))) return `\`rm ${target.raw}\` may remove a critical path`;
+          continue;
+        }
         value = segments.slice(0, at).join('/') || (value.startsWith('/') ? '/' : '.');
         glob = true;
       }

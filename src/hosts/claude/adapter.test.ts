@@ -208,12 +208,14 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     for (const sandbox of [undefined, { enabled: true, filesystem: { disabled: true } }]) {
       const s = await setup({ user: { permissions, ...(sandbox === undefined ? {} : { sandbox }) }, mode: 'bypassPermissions' });
       const kinds = Object.fromEntries(
-        ['cat .env', 'head -n 1 .env', 'cp .env copy.txt', 'echo x > .claude/settings.local.json', 'cat ~/notes/a.txt', 'cat a.txt | grep x', 'cat a.txt', 'git status'].map((c) => [c, check(s, bash(c, s.project))]),
+        ['cat .env', 'head -n 1 .env', 'cp .env copy.txt', 'sort -o.env a.txt', 'sort -ro.env a.txt', 'echo x > .claude/settings.local.json', 'cat ~/notes/a.txt', 'cat a.txt | grep x', 'cat a.txt', 'git status'].map((c) => [c, check(s, bash(c, s.project))]),
       );
       expect(kinds).toEqual({
         'cat .env': 'deny',
         'head -n 1 .env': 'deny',
         'cp .env copy.txt': 'deny',
+        'sort -o.env a.txt': 'deny',
+        'sort -ro.env a.txt': 'deny',
         'echo x > .claude/settings.local.json': 'deny',
         'cat ~/notes/a.txt': 'ask',
         'cat a.txt | grep x': 'ask',
@@ -233,8 +235,9 @@ describe('Bash in bypassPermissions without a sandbox', () => {
   it('refuses removing a top-level directory written with a trailing slash, and a mounted drive', async () => {
     const s = await setup({ mode: 'bypassPermissions' });
     const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB'];
+    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B', `rm -rf ${path.dirname(s.project)}/[p]roject`);
     for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
-    expect(check(s, bash('rm /mnt/data/old.log', s.project))).toBe('allow');
+    for (const command of ['rm /mnt/data/old.log', 'rm -rf build/[ab]', 'rm *.log']) expect(check(s, bash(command, s.project)), command).toBe('allow');
   });
 
   it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
