@@ -356,7 +356,7 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     expect((await decide('workspace-write', write(`${WS}/..name/a.txt`, null, 'x'))).decision.kind).toBe('allow');
     expect(patchPath(`${WS}/..name/a.txt`, WS)).toBe('..name/a.txt');
     expect(patchPath(path.dirname(WS), WS)).toBe(path.dirname(WS));
-    expect((await decide('read-only', inside, {}, ['codex', 'exec'])).decision).toMatchObject({ kind: 'deny', source: 'rule' });
+    expect((await decide('read-only', inside, { '/home/u/.codex/config.toml': 'approval_policy = "never"\n' })).decision).toMatchObject({ kind: 'deny', source: 'rule' });
   });
 
   it('applies exec policy rules to bash and to shell-shaped reads in every mode', async () => {
@@ -492,11 +492,11 @@ describe.runIf(posix)('sandbox mode × tool', () => {
   });
 
   it('treats the approval policy as untrusted when the turn narrows the sandbox', async () => {
-    const decide = async (config: string, sandboxMode?: string, argv = ['codex']) => {
-      const a = adapter({ '/home/u/.codex/config.toml': config }, { argv });
+    const decide = async (config: string | Record<string, string>, sandboxMode?: string, argv = ['codex'], target = path.join(WS, 'a.ts')) => {
+      const a = adapter(typeof config === 'string' ? { '/home/u/.codex/config.toml': config } : config, { argv });
       const c = ctx(sandboxMode === undefined ? {} : { sandboxMode });
       const p = await policyOf(a, c);
-      const kinds = [bash('python3 -c "print(6*7)"'), write(path.join(WS, 'a.ts'), null, 'x\n')].map((call) => a.checkStatic(call, c, p).kind);
+      const kinds = [bash('python3 -c "print(6*7)"'), write(target, null, 'x\n')].map((call) => a.checkStatic(call, c, p).kind);
       return { approval: p.payload.approvalPolicy, permissionMode: p.payload.permissionMode, containment: p.bashContainment.mode, kinds };
     };
     const strict = { approval: 'untrusted', permissionMode: 'default', kinds: ['ask', 'ask'] };
@@ -508,8 +508,14 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     for (const turn of ['read-only', 'workspace-write']) expect(await decide(unset, turn), turn).toMatchObject(strict);
     expect(await decide(unset, 'danger-full-access')).toMatchObject({ approval: 'never', containment: 'sandbox' });
     expect(await decide(unset)).toMatchObject({ approval: 'never', containment: 'sandbox' });
-    // Command-line flags do not make the session's mode known: the app-server ignores a root `-s`.
+    // Command-line flags may not reach the session (the app-server ignores a root `-s`): they never set its mode, never loosen its policy and add no writable roots.
     for (const argv of [['codex', 'exec'], ['codex', '--image', 'a.png', 'exec'], ['codex', '-s', 'read-only'], ['codex', '-c', 'sandbox_mode="read-only"']]) expect(await decide(unset, 'read-only', argv), argv.join(' ')).toMatchObject(strict);
+    for (const argv of [['codex', '-s', 'workspace-write'], ['codex', '-s', 'read-only']]) expect(await decide(full, 'workspace-write', argv), argv.join(' ')).toMatchObject(strict);
+    const ww = 'sandbox_mode = "workspace-write"\n';
+    expect(await decide(`approval_policy = "untrusted"\n${ww}`, 'workspace-write', ['codex', '-a', 'never'])).toMatchObject(strict);
+    expect(await decide({ '/home/u/.codex/p.config.toml': `approval_policy = "never"\n${ww}` }, 'workspace-write', ['codex', '-p', 'p'])).toMatchObject(strict);
+    expect(await decide(`approval_policy = "never"\n${ww}`, 'workspace-write', ['codex', '--add-dir', '/data'], '/data/a.ts')).toMatchObject({ approval: 'never', kinds: ['allow', 'deny'] });
+    expect((await policyOf(adapter({ '/home/u/.codex/config.toml': ww }, { argv: ['codex', '-c', 'sandbox_workspace_write.network_access=true'] }), ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ network: false });
   });
 
   it('fails the load when a listed rule file disappears', async () => {

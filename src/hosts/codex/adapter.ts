@@ -63,6 +63,7 @@ export interface CodexHostAdapterOptions {
 
 const READ_ONLY_SUBPATHS = ['.git', '.agents', '.codex', '.aws'];
 const SANDBOX_MODES_BY_PERMISSIVENESS: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'];
+const APPROVALS_BY_PERMISSIVENESS: readonly ApprovalPolicy[] = ['untrusted', 'on-request', 'on-failure', 'never'];
 
 function isInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
@@ -138,16 +139,22 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
 
     let sandboxMode = config.sandboxMode;
     let approvalPolicy = config.approvalPolicy;
+    let configuredRoots = config.writableRoots;
+    let networkAccess = config.networkAccess;
     if (ctx.sandboxMode !== undefined) {
+      const rank = (m: SandboxMode): number => SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(m);
       const turn = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === ctx.sandboxMode);
       if (turn === undefined) throw new ConfigError(`unknown Codex sandbox mode ${JSON.stringify(ctx.sandboxMode)}`);
-      // Without sandbox_mode in a config file, Codex derives the session's from project trust (not resolved here); flags do not count, the app-server ignores a root `-s`.
-      const configured = config.layers.some((l) => l.source !== 'session-flags' && getPath(l.config, ['sandbox_mode']) !== undefined);
-      const narrower = SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(turn) < SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(sandboxMode);
-      if (narrower) sandboxMode = turn;
+      if (rank(turn) < rank(sandboxMode)) sandboxMode = turn;
+      // Command-line flags may not reach the session (the app-server ignores a root `-s`), so its own settings are the
+      // config files'; without sandbox_mode there, Codex derives the mode from project trust (not resolved here).
+      const files = loadCodexConfig(ctx.cwd, { ...io, parentArgv: () => ['codex'] });
+      const narrower = getPath(files.merged, ['sandbox_mode']) === undefined ? turn !== 'danger-full-access' : rank(turn) < rank(files.sandboxMode);
       // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox may
-      // also ask for approvals the config does not: the policy is unknown, so take the strictest.
-      if (narrower || (!configured && turn !== 'danger-full-access')) approvalPolicy = 'untrusted';
+      // also ask for approvals the config does not: the policy is unknown, so take the strictest. Flags only tighten the rest.
+      approvalPolicy = narrower ? 'untrusted' : (APPROVALS_BY_PERMISSIVENESS.find((a) => a === config.approvalPolicy || a === files.approvalPolicy) ?? 'untrusted');
+      configuredRoots = config.writableRoots.filter((r) => files.writableRoots.includes(r));
+      networkAccess &&= files.networkAccess;
     }
     const allowed = config.requirements?.allowedSandboxModes;
     if (allowed !== undefined && !allowed.includes(sandboxMode)) {
@@ -164,8 +171,8 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
     // The run's scratch directory is writable where Codex already lets commands write temp files, and in
     // danger-full-access, where everything is; read-only and a config that excludes both temp dirs get none.
     const scratchRoot = ctx.scratchDir !== undefined && (sandboxMode === 'danger-full-access' || (sandboxMode === 'workspace-write' && tmpRoots.length > 0)) ? ctx.scratchDir : undefined;
-    const writableRoots = unique([config.cwd, ...config.writableRoots, ...tmpRoots, ...(scratchRoot === undefined ? [] : [scratchRoot])].map((p) => path.resolve(p)));
-    const bashContainment = containmentFor(sandboxMode, writableRoots, config.networkAccess);
+    const writableRoots = unique([config.cwd, ...configuredRoots, ...tmpRoots, ...(scratchRoot === undefined ? [] : [scratchRoot])].map((p) => path.resolve(p)));
+    const bashContainment = containmentFor(sandboxMode, writableRoots, networkAccess);
 
     const stateDir = this.#opts.stateDir ?? stateDirPath(io.env, io.home);
     const homeCodex = path.join(io.home, '.codex');
@@ -212,7 +219,7 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       mcp,
       ...(scratchRoot === undefined ? {} : { scratchRoot }),
       // Configured writable roots and --add-dir widen the tools' workspace in workspace-write only; /tmp and $TMPDIR do not.
-      ...(sandboxMode === 'workspace-write' ? { additionalRoots: unique(config.writableRoots.map((p) => path.resolve(p))) } : {}),
+      ...(sandboxMode === 'workspace-write' ? { additionalRoots: unique(configuredRoots.map((p) => path.resolve(p))) } : {}),
       payload: {
         sandboxMode,
         approvalPolicy,
