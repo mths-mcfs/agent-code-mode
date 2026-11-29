@@ -26,7 +26,7 @@ import path from 'node:path';
 import { stateDirPath } from '../../core/state-dir.js';
 import type { BashContainment, BashShell, Decision, HostAdapter, HostCall, PolicyLoadError, PolicySnapshot, PreparedCall, PreparedCallOf, PreparedMcpCall, SearchLowering, SessionContext } from '../../core/types.js';
 import { codexMcpDecision, discoverCodexMcp, type CodexMcpRules } from './mcp.js';
-import { codexSessionIo, ConfigError, getPath, isTable, loadCodexConfig, ruleFiles, type ApprovalPolicy, type ConfigIo, type SandboxMode } from './config.js';
+import { APPROVALS, codexSessionIo, ConfigError, getPath, isTable, loadCodexConfig, ruleFiles, type ApprovalPolicy, type ConfigIo, type SandboxMode } from './config.js';
 import { executableLookupKey, isDangerousCommand, matchRules, parseRulesFile, RulesParseError, strictest, type ExecPolicy, type PrefixRule } from './exec-policy.js';
 import { discoverHooks, matcherMatches, runHooks, type HookHandler } from './hooks.js';
 import { APPLY_PATCH_NAMES, BASH_NAMES, mapUpdatedInput, nativeCall, NativeShapeError, shellCommandFor, type NativeCall } from './native.js';
@@ -144,8 +144,9 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       if (SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(turn) < SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(sandboxMode)) {
         sandboxMode = turn;
         // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox
-        // may also ask for approvals the config does not: the policy is unknown, so take the strictest.
-        approvalPolicy = 'untrusted';
+        // may also ask for approvals the config does not: the policy is unknown, so take the strictest the requirements allow.
+        const allowedApprovals = config.requirements?.allowedApprovalPolicies;
+        approvalPolicy = APPROVALS.find((a) => allowedApprovals?.includes(a) ?? true) ?? 'untrusted';
       }
     }
     const allowed = config.requirements?.allowedSandboxModes;
@@ -461,6 +462,8 @@ export function checkShellCommand(command: string, p: CodexPolicy, executor?: re
 export function checkFileWrite(absPath: string, p: CodexPolicy): Decision {
   const ask = (reason: string): Decision =>
     p.approvalPolicy === 'never' ? { kind: 'deny', source: 'rule', reason: `${reason}; approval policy never rejects it` } : { kind: 'ask', reason };
+  // Codex asks before every apply_patch under untrusted (safety.rs `assess_patch_safety`).
+  if (p.approvalPolicy === 'untrusted') return ask(`writing ${absPath} needs approval under the untrusted approval policy`);
   switch (p.sandboxMode) {
     case 'danger-full-access':
       return { kind: 'allow' };
