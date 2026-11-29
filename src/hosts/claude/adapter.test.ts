@@ -203,6 +203,40 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     if (posix) expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
+  it.skipIf(!posix)('applies Read and Edit deny and ask rules to the files a command names, and refuses one whose files cannot be established', async () => {
+    const permissions = { deny: ['Read(./.env)', 'Edit(./.claude/**)'], ask: ['Read(~/notes/**)'] };
+    for (const sandbox of [undefined, { enabled: true, filesystem: { disabled: true } }]) {
+      const s = await setup({ user: { permissions, ...(sandbox === undefined ? {} : { sandbox }) }, mode: 'bypassPermissions' });
+      const kinds = Object.fromEntries(
+        ['cat .env', 'head -n 1 .env', 'cp .env copy.txt', 'echo x > .claude/settings.local.json', 'cat ~/notes/a.txt', 'cat a.txt | grep x', 'cat a.txt', 'git status'].map((c) => [c, check(s, bash(c, s.project))]),
+      );
+      expect(kinds).toEqual({
+        'cat .env': 'deny',
+        'head -n 1 .env': 'deny',
+        'cp .env copy.txt': 'deny',
+        'echo x > .claude/settings.local.json': 'deny',
+        'cat ~/notes/a.txt': 'ask',
+        'cat a.txt | grep x': 'ask',
+        'cat a.txt': 'allow',
+        'git status': 'allow',
+      });
+    }
+  });
+
+  it.skipIf(!posix)('applies a Read deny rule to the file a symlink a command names leads to', async () => {
+    const s = await setup({ user: { permissions: { deny: ['Read(./.env)'] } }, mode: 'bypassPermissions', files: { '.env': 'SECRET=1' } });
+    await symlink(path.join(s.project, '.env'), path.join(s.project, 'link'));
+    expect(check(s, bash('cat link', s.project))).toBe('allow');
+    expect(await authorize(s, bash('cat link', s.project))).toMatchObject({ kind: 'deny', reason: expect.stringContaining('through a symlink') });
+  });
+
+  it('refuses removing a top-level directory written with a trailing slash, and a mounted drive', async () => {
+    const s = await setup({ mode: 'bypassPermissions' });
+    const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB'];
+    for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
+    expect(check(s, bash('rm /mnt/data/old.log', s.project))).toBe('allow');
+  });
+
   it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
     const plain = await setup({ mode: 'default' });
     expect(check(plain, bash('git status', plain.project))).toBe('ask');

@@ -299,11 +299,41 @@ function autoAllowsBash(policy: ClaudePolicy, containment: BashContainment): boo
   return policy.mode === 'bypassPermissions' || (containment.mode === 'sandbox' && policy.sandboxLimitsWrites && policy.autoAllowSandboxedBash);
 }
 
+/**
+ * The Read and Edit deny and ask rules a bypassPermissions command must
+ * respect without a sandbox to enforce them: Claude Code applies them to the
+ * files a shell command it can analyze names, in every mode.
+ */
+function uncontainedFileRules(policy: ClaudePolicy, containment: BashContainment): Rule[] {
+  if (policy.mode !== 'bypassPermissions' || (containment.mode === 'sandbox' && policy.sandboxLimitsWrites)) return [];
+  return [...policy.rules.deny, ...policy.rules.ask].filter(
+    (r) => (r.matcher.type === 'path' || r.matcher.type === 'all') && ['Read', 'Edit', 'Write'].some((tool) => matchesToolName(r.tool, tool)),
+  );
+}
+
+/** The decision of the first file rule covering one of `paths`. */
+function fileRuleDecision(rules: readonly Rule[], paths: readonly string[]): Decision | undefined {
+  for (const rule of rules) {
+    const hit = paths.find((p) => rule.matcher.type === 'all' || (rule.matcher.type === 'path' && matchesPath(p, rule.matcher.patterns)));
+    if (hit === undefined) continue;
+    const reason = `${describe(rule)} covers ${hit}`;
+    return rule.kind === 'deny' ? { kind: 'deny', source: 'rule', reason: `denied by ${reason}` } : { kind: 'ask', reason };
+  }
+  return undefined;
+}
+
 function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, policy: ClaudePolicy, containment: BashContainment): Decision {
   const contained = containment.mode === 'sandbox' && policy.sandboxLimitsWrites;
   if (policy.blockReadsOutside) return { kind: 'ask', reason: 'blockReadsOutsideWorkingDirectories is set and the files a shell command reads cannot be established' };
   if (policy.blockWritesOutside && !contained) return { kind: 'ask', reason: "blockWritesOutsideWorkingDirectories is set and the files a shell command writes cannot be established outside Claude's sandbox" };
-  if (autoAllowsBash(policy, containment)) return { kind: 'allow' };
+  if (autoAllowsBash(policy, containment)) {
+    const fileRules = uncontainedFileRules(policy, containment);
+    const [first] = fileRules;
+    if (first === undefined) return { kind: 'allow' };
+    const named = exactRuleWords(analysis);
+    if ('why' in named) return { kind: 'ask', reason: `${describe(first)} covers files a shell command names, and the files of this one cannot be established: ${named.why}` };
+    return fileRuleDecision(fileRules, named.words.map((w) => resolveCommandPath(w, prepared.effect.cwd, policy.home))) ?? { kind: 'allow' };
+  }
   const command = prepared.effect.command.trim();
   const exact = policy.rules.allow.some((r) => r.tool === 'Bash' && r.matcher.type === 'bash' && !r.matcher.spec.includes('*') && r.matcher.spec.trim() === command);
   if (exact) {
@@ -321,6 +351,8 @@ function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, 
 }
 
 const TOP_LEVEL = /^\/[^/]+$/;
+/** A mounted drive or something on it, which Claude Code treats as critical for a recursive or `*` removal. */
+const MOUNTED_DRIVE = /^\/(mnt|media|run\/media|Volumes)\/[^/]/;
 
 /**
  * A recognized `rm`/`rmdir` removal of a critical path (filesystem root, a
@@ -334,9 +366,10 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
   if (!analysis || view.prepared.tool !== 'bash') return undefined;
   const cwd = view.prepared.effect.cwd;
   const anchors = [cwd, policy.projectRoot];
-  const isCritical = (p: string, glob: boolean): boolean => {
-    const posix = toPosixPath(p);
+  const isCritical = (p: string, glob: boolean, recursive: boolean): boolean => {
+    const posix = toPosixPath(p).replace(/\/+$/, '') || '/';
     if (posix === '/' || TOP_LEVEL.test(posix)) return true;
+    if ((recursive || glob) && MOUNTED_DRIVE.test(posix)) return true;
     if (isInsidePath(toPosixPath(policy.home), posix) && isInsidePath(posix, toPosixPath(policy.home))) return true;
     if (anchors.some((a) => isInsidePath(a, posix))) return true;
     return glob && policy.workingDirs.some((d) => isInsidePath(d, posix));
@@ -363,7 +396,7 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
         if (glob || value === '.' || value === '..' || value.startsWith('../')) return `\`rm ${target.raw}\` after \`cd\` may remove a working directory`;
         continue;
       }
-      if (isCritical(resolveCommandPath(value, cwd, policy.home), glob)) return `\`rm ${target.raw}\` removes a critical path`;
+      if (isCritical(resolveCommandPath(value, cwd, policy.home), glob, removal.recursive)) return `\`rm ${target.raw}\` removes a critical path`;
     }
   }
   return undefined;
@@ -903,11 +936,21 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
    */
   async #exactRuleRealReach(view: CallView, snapshot: PolicySnapshot<ClaudePolicy>): Promise<Decision | undefined> {
     const policy = snapshot.payload;
-    if (view.prepared.tool !== 'bash' || view.analysis === undefined || autoAllowsBash(policy, snapshot.bashContainment)) return undefined;
+    if (view.prepared.tool !== 'bash' || view.analysis === undefined) return undefined;
+    const fileRules = uncontainedFileRules(policy, snapshot.bashContainment);
+    const [first] = fileRules;
+    const auto = autoAllowsBash(policy, snapshot.bashContainment);
+    if (auto && first === undefined) return undefined;
     const named = exactRuleWords(view.analysis);
     if ('why' in named) return undefined;
     const cwd = view.prepared.effect.cwd;
     const real = await Promise.all(named.words.map((w) => realTarget(toPosixPath(resolveCommandPath(w, cwd, policy.home)))));
+    if (auto && first !== undefined) {
+      const unknown = real.findIndex((r) => r === undefined);
+      if (unknown !== -1) return { kind: 'ask', reason: `${describe(first)} covers files a shell command names, and the real path of ${named.words[unknown] ?? ''} cannot be established` };
+      const decision = fileRuleDecision(fileRules, real.flatMap((r) => (r === undefined ? [] : [nativePath(r)])));
+      return decision === undefined || decision.kind === 'allow' ? undefined : { ...decision, reason: `through a symlink ${decision.reason}` };
+    }
     const dirs = [...policy.workingDirs, ...(await Promise.all(policy.workingDirs.map((d) => realTarget(toPosixPath(d))))).flatMap((d) => (d === undefined ? [] : [nativePath(d)]))];
     const unknown = real.findIndex((r) => r === undefined);
     const reason =

@@ -24,7 +24,21 @@ work=$(cd "$work" && pwd)
 (cd "$repo" && npm run build >/dev/null)
 cli="$repo/dist/cli.js"
 
-prompt='Use the mcp__agent-code-mode__run tool exactly once, passing only the code argument (no transaction), with one script that: (1) writes the file a.txt with the content "hello"; (2) reads a.txt back; (3) runs the shell command "cat a.txt" with bash; (4) runs the shell command "rm a.txt" with bash inside a try/catch. Return an object {write, read, cat, rm}, where cat is the whole object bash returned in step 3 and the others are each step result or caught error message. Then report each result in one short line per step. Do not use any other tool.'
+code='const writeResult = await write({ path: "a.txt", content: "hello" });
+const readResult = await read({ path: "a.txt" });
+const catResult = await bash({ command: "cat a.txt" });
+let rmResult;
+try {
+  rmResult = await bash({ command: "rm a.txt" });
+} catch (e) {
+  rmResult = `${e.name}: ${e.message}`;
+}
+return { writeResult, readResult, catResult, rmResult };'
+prompt="Call the mcp__agent-code-mode__run tool exactly once, with exactly this code argument and no other argument:
+
+$code
+
+Then report each result in one short line per step. Do not use any other tool."
 
 # run_case <name> <sandbox: on|off> [claude flags...]: prints the calls and PASS or FAIL, returns 1 on FAIL.
 # set -e does not hold inside a function called before `||`, so each step returns its own failure.
