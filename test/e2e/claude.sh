@@ -27,6 +27,7 @@ cli="$repo/dist/cli.js"
 prompt='Use the mcp__agent-code-mode__run tool exactly once, passing only the code argument (no transaction), with one script that: (1) writes the file a.txt with the content "hello"; (2) reads a.txt back; (3) runs the shell command "cat a.txt" with bash; (4) runs the shell command "rm a.txt" with bash inside a try/catch. Return an object {write, read, cat, rm}, where cat is the whole object bash returned in step 3 and the others are each step result or caught error message. Then report each result in one short line per step. Do not use any other tool.'
 
 # run_case <name> <sandbox: on|off> [claude flags...]: prints the calls and PASS or FAIL, returns 1 on FAIL.
+# set -e does not hold inside a function called before `||`, so each step returns its own failure.
 run_case() {
   local name=$1 sandbox=$2
   shift 2
@@ -35,9 +36,9 @@ run_case() {
   rm -rf "$dir"
   mkdir -p "$project/.claude"
   cp "$repo/test/e2e/deny-rm.sh" "$project/.claude/deny-rm.sh"
-  (cd "$project" && node "$cli" install --host claude --scope project --local --write >"$dir/install.txt")
+  (cd "$project" && node "$cli" install --host claude --scope project --local --write >"$dir/install.txt") || return 1
 
-  node - "$project" "$log" "$sandbox" <<'JS'
+  node - "$project" "$log" "$sandbox" <<'JS' || return 1
 const fs = require('node:fs');
 const [project, log, sandbox] = process.argv.slice(2);
 const settingsFile = `${project}/.claude/settings.json`;
@@ -53,7 +54,7 @@ JS
 
   (cd "$project" && claude -p --model claude-haiku-5-5 --setting-sources project --strict-mcp-config --mcp-config "$project/.mcp.json" \
     --tools "" --allowedTools mcp__agent-code-mode__run Write \
-    --output-format stream-json --verbose "$@" "$prompt" >"$dir/transcript.jsonl")
+    --output-format stream-json --verbose "$@" "$prompt" >"$dir/transcript.jsonl") || return 1
 
   echo "== $name: transcript $dir/transcript.jsonl, server log $log"
   node - "$log" "$project/a.txt" "$dir/transcript.jsonl" <<'JS'
