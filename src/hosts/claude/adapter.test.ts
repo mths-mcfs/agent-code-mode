@@ -237,7 +237,9 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     const s = await setup({ mode: 'bypassPermissions' });
     const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB'];
     critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/');
-    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B', `rm -rf ${path.dirname(s.project)}/[p]roject`);
+    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B');
+    // A Windows path's backslashes are escapes to bash, not separators.
+    if (posix) critical.push(`rm -rf ${path.dirname(s.project)}/[p]roject`);
     for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
     const deep = ['rm -rf /Volumes/USB/proj/dist', 'rm -rf /mnt/data/proj/build', 'rm -rf /mnt/c/Users/me/proj/node_modules'];
     for (const command of ['rm /mnt/data/old.log', 'rm -rf build/[ab]', 'rm *.log', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
