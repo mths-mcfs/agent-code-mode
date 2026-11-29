@@ -28,6 +28,9 @@ export const SERVER_NAME = 'agent-code-mode';
  */
 export const SERVER_INSTRUCTIONS = CODEX_SEARCH_NOTE;
 
+const MCP_CALL_LINE =
+  'mcpCall(server, tool, args?, {timeoutMs?}?) -> {isError, structuredContent?, text?, truncated?, overflow?}: a tool of an MCP server the host configures, authorized as mcp__<server>__<tool>; never rolled back\n';
+
 export const RUN_DESCRIPTION = `Run a JavaScript script (the body of an async function; return a value) that calls these async globals. Each call goes through the host's permission rules and hooks; a denied call rejects with PermissionDenied, other failures with ToolError. Paths are relative to the working directory. QuickJS, no require/process/fs.
 bash({command, cwd?, timeoutMs?}) -> {exitCode, signal, stdout, stderr, truncated, timedOut}
 read({path, offset?, limit?}) -> {path, content (exact text), startLine, totalLines, truncated}
@@ -36,8 +39,7 @@ edit({path, oldString, newString, replaceAll?}) -> {path, replacements, matchStr
 grep({pattern, path?, glob?, ignoreCase?, maxResults?}) -> {columns: [file, line, text], rows, count, truncated, filtered}
 glob({pattern, path?, maxResults?}) -> {files, truncated, filtered}
 readOverflow(id, offset?, limit?) -> {text, offset, totalChars, truncated}: a page of the result JSON a response cut (its overflow.id)
-mcpCall(server, tool, args?, {timeoutMs?}?) -> {isError, structuredContent?, text?, truncated?, overflow?}: a tool of an MCP server the host configures, authorized as mcp__<server>__<tool>; never rolled back
-test({command, cwd?, timeoutMs?}) -> {ok, exitCode, timedOut, runner, passed, failed, skipped, failures: [{name, message?}], truncated, output?}: runs the project's test command as a bash call and reads its totals; ok only on exit 0 with no failure found
+${MCP_CALL_LINE}test({command, cwd?, timeoutMs?}) -> {ok, exitCode, timedOut, runner, passed, failed, skipped, failures: [{name, message?}], truncated, output?}: runs the project's test command as a bash call and reads its totals; ok only on exit 0 with no failure found
 undo({paths?}?) -> {restored, skipped: [{path, reason}], notUndone?}: with transaction: true, puts back what this run's writes and edits changed (all, or those paths); a file changed since by someone else is left as it is; bash effects stay
 scratchDir: a private directory for throwaway files, deleted when the run ends, not in changedFiles or diff (undefined when the host grants none)
 The response counts calls per tool and lists the denied and failed ones (verbose: true lists all). A large diff comes as diffStat. transaction: true rolls back file changes if the script fails.
@@ -60,6 +62,8 @@ export interface McpServerOptions {
   /** `--host` flag; skips detection. */
   readonly host?: HostKind;
   readonly hybrid?: boolean;
+  /** `--no-upstream`: discovers and starts no upstream MCP server, and every `mcpCall` fails. */
+  readonly noUpstream?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly serverCwd?: string;
   readonly stateDir?: string;
@@ -239,7 +243,7 @@ export function createMcpServer(opts: McpServerOptions): Server {
   const upstreams = opts.upstreams ?? new McpUpstreams({ overflow, clientVersion: opts.version });
   const sessionHost = detectHost({ flag: opts.host, env, meta: undefined });
   // A serve that is itself an upstream of another serve starts none: a config that names agent-code-mode would recurse.
-  if (sessionHost !== 'generic' && env[UPSTREAM_ENV] === undefined) {
+  if (opts.noUpstream !== true && sessionHost !== 'generic' && env[UPSTREAM_ENV] === undefined) {
     const discover = async (): Promise<readonly McpServerSpec[]> => {
       const runtime = runtimeFor(sessionHost);
       const policy = await runtime.adapter.loadPolicy(await runtime.contextProvider.resolve({ env, meta: undefined, roots: [], serverCwd }));
@@ -268,7 +272,8 @@ export function createMcpServer(opts: McpServerOptions): Server {
     }
   };
 
-  const listed: Tool = opts.hybrid === true ? { ...RUN_TOOL, description: `${RUN_DESCRIPTION}\n${HYBRID_GUIDANCE}` } : RUN_TOOL;
+  const description = opts.noUpstream === true ? RUN_DESCRIPTION.replace(MCP_CALL_LINE, '') : RUN_DESCRIPTION;
+  const listed: Tool = { ...RUN_TOOL, description: opts.hybrid === true ? `${description}\n${HYBRID_GUIDANCE}` : description };
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [listed] }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<McpToolResponse> => {
@@ -296,7 +301,7 @@ export function createMcpServer(opts: McpServerOptions): Server {
         signal: extra.signal,
         maxTimeoutMs: runtime.maxTimeoutMs,
         overflow,
-        mcp: upstreams,
+        ...(opts.noUpstream === true ? {} : { mcp: upstreams }),
       });
       const warnings = recovered.flatMap(recoveryWarnings);
       const result = warnings.length === 0 ? ran : { ...ran, warnings: [...warnings, ...ran.warnings] };

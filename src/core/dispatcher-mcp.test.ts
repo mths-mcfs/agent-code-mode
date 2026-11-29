@@ -162,10 +162,12 @@ describe('Dispatcher mcpCall', () => {
     expect(ok.adapter.postToolUses[0]?.result).toEqual({ isError: false, structuredContent: { got: {} } });
   });
 
-  it('fails every mcpCall when the server has no MCP runtime', async () => {
+  it('fails every mcpCall when the server has no MCP runtime, before any rule or hook sees it', async () => {
     const ctx = makeContext('/ws');
     const adapter = new StaticHostAdapter({ mcp: MCP });
     const dispatcher = new Dispatcher<null>({ adapter, tools: new MemoryToolRuntime({ root: '/ws' }), ctx, policy: await adapter.loadPolicy(ctx) });
-    expect(errorOf(await dispatcher.dispatch('mcp', { server: 'srv', tool: 't' }))).toMatchObject({ name: 'ToolError' });
+    expect(errorOf(await dispatcher.dispatch('mcp', { server: 'srv', tool: 't' }))).toMatchObject({ name: 'ToolError', message: expect.stringContaining('mcpCall is turned off') });
+    expect(adapter.staticChecked).toEqual([]);
+    expect(adapter.authorized).toEqual([]);
   });
 });
