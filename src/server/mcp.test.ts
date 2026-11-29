@@ -322,6 +322,47 @@ describe('MCP server and the session\'s upstream servers', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
+  it('with noUpstream starts no server of the session, waits for no injected pool, leaves mcpCall out of both descriptions and fails it', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'acm-no-upstream-'));
+    const log = path.join(dir, 'log.jsonl');
+    const spec: McpServerSpec = {
+      name: 'srv',
+      command: process.execPath,
+      args: [path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp', 'fixtures', 'upstream-server.mjs')],
+      env: { PATH: process.env['PATH'] ?? '', FIXTURE_LOG: log },
+      cwd: dir,
+      startupTimeoutMs: 10_000,
+      origin: 'test',
+      autostart: true,
+      secrets: [],
+    };
+    const adapter = new StaticHostAdapter({ host: 'claude', mcp: { servers: [spec], notes: [] } });
+    const tools = new MemoryToolRuntime({ root: '/ws', files: { 'notes.txt': 'hello\n' } });
+    const factory: RuntimeFactory = (host) => ({ host, contextProvider: new GenericContextProvider(), adapter, tools, sandbox: new QuickJsSandbox(), maxTimeoutMs: 10_000 });
+    // An injected pool still starting holds no run back.
+    const upstreams = new McpUpstreams();
+    upstreams.start(new Promise(() => undefined));
+    const server = createMcpServer({ version: '0', host: 'claude', noUpstream: true, env: {}, serverCwd: '/ws', stateDir: '/nonexistent-state', recoverJournals: false, createRuntime: factory, upstreams });
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closers.push(async () => {
+      await client.close();
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const { tools: listed } = await client.listTools();
+    expect(listed[0]?.description).not.toContain('mcpCall');
+    expect(JSON.stringify(listed[0]?.inputSchema)).not.toContain('mcpCall');
+    expect(listed[0]?.description).toContain('readOverflow(id, offset?, limit?)');
+    const code = `let failed; try { await mcpCall('srv', 'echo'); } catch (e) { failed = e.name + ': ' + e.message; } return { failed, notes: (await read({ path: 'notes.txt' })).content };`;
+    const body = JSON.parse(textOf(await client.callTool({ name: 'run', arguments: { code } })));
+    expect(body).toMatchObject({ ok: true, result: { failed: expect.stringMatching(/^ToolError: mcpCall is turned off/), notes: 'hello\n' } });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
   it('runs no script before the session\'s upstream servers are spawned', async () => {
     const upstreams = new McpUpstreams();
     let release: (specs: readonly McpServerSpec[]) => void = () => undefined;

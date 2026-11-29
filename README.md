@@ -29,6 +29,8 @@ claude mcp add --scope user agent-code-mode -- npx -y agent-code-mode serve --ho
 
 Claude Code keeps its own file and shell tools next to `run`. `--hybrid` adds one line to the `run` description that says when to use each: a native tool for one read, edit or command, and `run` for three or more calls, a loop over files, or filtering a large output. Without `--hybrid` that line is left out. Remove the flag from the server entry if you turn Claude Code's own tools off.
 
+`serve --no-upstream` (for either host) starts none of the host's MCP servers. The host already runs each of them, so a server installed for every session would otherwise start a second copy of each stdio server it configures. With the flag, `mcpCall` is left out of the `run` and `code` descriptions, a well-formed call to it fails with a ToolError that says it is turned off before any rule or hook sees it, and no `run` waits for a server to start.
+
 ```json
 {
   "hooks": {

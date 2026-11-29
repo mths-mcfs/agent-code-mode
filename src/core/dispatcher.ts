@@ -427,14 +427,17 @@ export class Dispatcher<P = unknown> {
     // Until the server's secrets are known the summary carries no input: a call refused or stopped before then shows none.
     const summary = `mcp ${call.args.server}.${call.args.tool} <input not shown>`;
     this.#labels[slot] = { id, tool: label, summary };
+    const mcp = this.#opts.mcp;
+    // Before the policy and the hooks: a call that can reach no server is never authorized.
+    if (mcp === undefined) return Promise.resolve(this.#fail(slot, id, label, summary, started, { kind: 'error', error: new ToolError('tool-error', 'mcpCall is turned off: this server was started with --no-upstream, so it reaches no MCP server') }));
     const policy = this.#opts.policy;
     if (isPolicyError(policy)) {
       return Promise.resolve(this.#fail(slot, id, label, summary, started, { kind: 'deny', source: 'unsupported-config', reason: `host configuration could not be loaded: ${policy.error}` }));
     }
-    return this.#queue(() => this.#mcpPipeline(slot, call, label, summary, policy, started));
+    return this.#queue(() => this.#mcpPipeline(slot, call, label, summary, policy, started, mcp));
   }
 
-  async #mcpPipeline(slot: number, call: McpCall, label: string, summary: string, policy: PolicySnapshot<P>, started: number): Promise<CallReply> {
+  async #mcpPipeline(slot: number, call: McpCall, label: string, summary: string, policy: PolicySnapshot<P>, started: number, mcp: McpRuntime): Promise<CallReply> {
     const fail = (failure: Failure): CallReply => this.#fail(slot, call.id, label, summary, started, failure);
     if (this.#hasStopped()) return fail(this.#stoppedFailure());
     if (policy.mcp?.unsupported !== undefined) return fail({ kind: 'deny', source: 'unsupported-config', reason: policy.mcp.unsupported });
@@ -469,12 +472,10 @@ export class Dispatcher<P = unknown> {
       this.#labels[slot] = { id: call.id, tool: label, summary };
     }
     if (this.#hasStopped()) return fail(this.#stoppedFailure());
-    return this.#commitMcp(slot, prepared, spec, label, summary, policy, started);
+    return this.#commitMcp(slot, prepared, spec, label, summary, policy, started, mcp);
   }
 
-  async #commitMcp(slot: number, prepared: PreparedMcpCall, spec: McpServerSpec, label: string, summary: string, policy: PolicySnapshot<P>, started: number): Promise<CallReply> {
-    const mcp = this.#opts.mcp;
-    if (mcp === undefined) return this.#fail(slot, prepared.id, label, summary, started, { kind: 'error', error: new ToolError('tool-error', 'mcpCall: this server has no upstream MCP runtime') });
+  async #commitMcp(slot: number, prepared: PreparedMcpCall, spec: McpServerSpec, label: string, summary: string, policy: PolicySnapshot<P>, started: number, mcp: McpRuntime): Promise<CallReply> {
     const signal = this.#abort.signal;
     await this.#checkWatched(policy, { call: prepared.id, command: summary, when: 'during' });
     let result: McpResult;

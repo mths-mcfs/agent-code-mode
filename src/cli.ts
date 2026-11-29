@@ -12,9 +12,10 @@ import { createMcpServer } from './server/mcp.js';
 const USAGE = `Usage: agent-code-mode <command>
 
 Commands:
-  serve [--host claude|codex|generic] [--hybrid]
+  serve [--host claude|codex|generic] [--hybrid] [--no-upstream]
                                         Run the MCP stdio server; --hybrid tells the model when to use run
-                                        and when a native tool is enough (for hosts that keep their own tools)
+                                        and when a native tool is enough (for hosts that keep their own tools);
+                                        --no-upstream starts none of the host's MCP servers and turns mcpCall off
   hook                                  Claude Code companion hook (reads the hook input on stdin, prints nothing)
   install --host claude|codex [--scope user|project] [--write] [--local]
                                         Print, and with --write apply, the host configuration
@@ -37,23 +38,29 @@ const HostSchema = z.enum(['claude', 'codex', 'generic']);
 interface ServeArgs {
   readonly host?: HostKind;
   readonly hybrid: boolean;
+  readonly noUpstream: boolean;
 }
 
 function parseServeArgs(args: readonly string[]): ServeArgs | Error {
   let host: HostKind | undefined;
   let hybrid = false;
+  let noUpstream = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] ?? '';
     if (arg === '--hybrid' && !hybrid) {
       hybrid = true;
       continue;
     }
+    if (arg === '--no-upstream' && !noUpstream) {
+      noUpstream = true;
+      continue;
+    }
     const value = arg === '--host' ? args[++i] : arg.startsWith('--host=') ? arg.slice('--host='.length) : undefined;
     const parsed = HostSchema.safeParse(value);
-    if (host !== undefined || !parsed.success) return new Error('serve accepts one --host option (claude, codex or generic) and --hybrid');
+    if (host !== undefined || !parsed.success) return new Error('serve accepts one --host option (claude, codex or generic), --hybrid and --no-upstream');
     host = parsed.data;
   }
-  return { hybrid, ...(host ? { host } : {}) };
+  return { hybrid, noUpstream, ...(host ? { host } : {}) };
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
