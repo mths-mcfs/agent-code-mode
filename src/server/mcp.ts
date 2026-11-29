@@ -8,7 +8,7 @@ import { errorMessage } from '../core/errors.js';
 import { formatRunResult, type McpToolResponse } from '../core/output.js';
 import { OverflowStore } from '../core/overflow.js';
 import { runScript, toRunRequest } from '../core/run.js';
-import { RUN_INPUT_JSON_SCHEMA, parseRunArgs } from '../core/schemas.js';
+import { RUN_CODE_DESCRIPTION, RUN_INPUT_JSON_SCHEMA, parseRunArgs } from '../core/schemas.js';
 import { stateDirPath } from '../core/state-dir.js';
 import { scratchBase, sweepScratch } from '../tools/scratch.js';
 import { CODEX_SEARCH_NOTE } from '../hosts/codex/index.js';
@@ -272,8 +272,11 @@ export function createMcpServer(opts: McpServerOptions): Server {
     }
   };
 
-  const description = opts.noUpstream === true ? RUN_DESCRIPTION.replace(MCP_CALL_LINE, '') : RUN_DESCRIPTION;
-  const listed: Tool = { ...RUN_TOOL, description: opts.hybrid === true ? `${description}\n${HYBRID_GUIDANCE}` : description };
+  const off = opts.noUpstream === true;
+  const description = off ? RUN_DESCRIPTION.replace(MCP_CALL_LINE, '') : RUN_DESCRIPTION;
+  const code = { type: 'string', description: RUN_CODE_DESCRIPTION.replace(', mcpCall', '') };
+  const inputSchema = off ? { ...RUN_INPUT_JSON_SCHEMA, properties: { ...RUN_INPUT_JSON_SCHEMA.properties, code } } : RUN_INPUT_JSON_SCHEMA;
+  const listed: Tool = { ...RUN_TOOL, inputSchema, description: opts.hybrid === true ? `${description}\n${HYBRID_GUIDANCE}` : description };
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [listed] }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<McpToolResponse> => {
@@ -292,7 +295,7 @@ export function createMcpServer(opts: McpServerOptions): Server {
       const ctx = await runtime.contextProvider.resolve({ env, meta, roots, serverCwd });
       const recovered = await recoverFor(ctx, runtime);
       // No script runs before the session's servers have initialized, so none can change files they still load.
-      await upstreams.ready();
+      if (!off) await upstreams.ready();
       const ran = await runScript(toRunRequest(args.value, runtime.maxTimeoutMs), {
         sandbox: runtime.sandbox,
         adapter: runtime.adapter,

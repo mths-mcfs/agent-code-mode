@@ -168,6 +168,9 @@ export const RunArgsSchema = z.object({
 
 export type RunArgs = z.infer<typeof RunArgsSchema>;
 
+export const RUN_CODE_DESCRIPTION =
+  'Body of an async JavaScript function. Use await with the bindings bash, read, write, edit, grep, glob, test, undo, readOverflow, mcpCall; the return value is the result.';
+
 /** JSON Schema of the `run` input, as announced in `tools/list`. */
 export const RUN_INPUT_JSON_SCHEMA: {
   type: 'object';
@@ -176,11 +179,7 @@ export const RUN_INPUT_JSON_SCHEMA: {
 } = {
   type: 'object',
   properties: {
-    code: {
-      type: 'string',
-      description:
-        'Body of an async JavaScript function. Use await with the bindings bash, read, write, edit, grep, glob, test, undo, readOverflow, mcpCall; the return value is the result.',
-    },
+    code: { type: 'string', description: RUN_CODE_DESCRIPTION },
     verbose: {
       type: 'boolean',
       description: 'Return every call and the whole diff instead of call counts and a diff summary.',
