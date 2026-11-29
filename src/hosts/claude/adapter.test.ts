@@ -199,7 +199,8 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     expect(check(s, bash('git push origin main', s.project))).toBe('ask');
     expect(check(s, bash('rmdir /tmp', s.project))).toBe('ask');
     for (const uncertain of ['cat <<EOF\n$(pwd)\nEOF', 'eval "$X"', '$CMD x']) expect(check(s, bash(uncertain, s.project)), uncertain).toBe('ask');
-    expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
+    // Command hooks are not supported on Windows, so the call is refused before any hook runs.
+    if (posix) expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
   it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
