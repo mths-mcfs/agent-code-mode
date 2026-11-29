@@ -141,14 +141,13 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
     if (ctx.sandboxMode !== undefined) {
       const turn = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === ctx.sandboxMode);
       if (turn === undefined) throw new ConfigError(`unknown Codex sandbox mode ${JSON.stringify(ctx.sandboxMode)}`);
-      // Without an explicit sandbox_mode, Codex derives the session's from project trust, which is not resolved here.
-      const configured = getPath(config.merged, ['sandbox_mode']) !== undefined || config.cmdline?.sandboxMode !== undefined || config.cmdline?.bypassApprovalsAndSandbox === true;
+      // Without sandbox_mode in a config file, Codex derives the session's from project trust (not resolved here); flags do not count, the app-server ignores a root `-s`.
+      const configured = config.layers.some((l) => l.source !== 'session-flags' && getPath(l.config, ['sandbox_mode']) !== undefined);
       const narrower = SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(turn) < SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(sandboxMode);
       if (narrower) sandboxMode = turn;
       // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox may
-      // also ask for approvals the config does not: the policy is unknown, so take the strictest. `codex exec`
-      // runs its one turn with the command line's policy.
-      if ((narrower || (!configured && turn !== 'danger-full-access')) && config.cmdline?.exec !== true) approvalPolicy = 'untrusted';
+      // also ask for approvals the config does not: the policy is unknown, so take the strictest.
+      if (narrower || (!configured && turn !== 'danger-full-access')) approvalPolicy = 'untrusted';
     }
     const allowed = config.requirements?.allowedSandboxModes;
     if (allowed !== undefined && !allowed.includes(sandboxMode)) {

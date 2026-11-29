@@ -326,7 +326,7 @@ describe.runIf(posix)('sandbox mode × tool', () => {
   const rules = { '/home/u/.codex/rules/default.rules': 'prefix_rule(pattern=["rm"], decision="forbidden")\nprefix_rule(pattern=["git", "push"], decision="prompt")\n' };
 
   async function decide(mode: string, prepared: PreparedCall, files: Record<string, string> = {}, argv: string[] = ['codex']) {
-    const a = adapter(files, { argv: [...argv, '-s', mode] });
+    const a = adapter({ ...files, '/home/u/.codex/config.toml': `sandbox_mode = "${mode}"\n${files['/home/u/.codex/config.toml'] ?? ''}` }, { argv });
     const c = ctx({ sandboxMode: mode });
     const p = await policyOf(a, c);
     return { decision: a.checkStatic(prepared, c, p), containment: p.bashContainment };
@@ -508,8 +508,8 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     for (const turn of ['read-only', 'workspace-write']) expect(await decide(unset, turn), turn).toMatchObject(strict);
     expect(await decide(unset, 'danger-full-access')).toMatchObject({ approval: 'never', containment: 'sandbox' });
     expect(await decide(unset)).toMatchObject({ approval: 'never', containment: 'sandbox' });
-    // `codex exec` runs its one turn with the command line's approval policy.
-    expect(await decide('', 'read-only', ['codex', 'exec'])).toMatchObject({ approval: 'never', kinds: ['allow', 'deny'] });
+    // Command-line flags do not make the session's mode known: the app-server ignores a root `-s`.
+    for (const argv of [['codex', 'exec'], ['codex', '--image', 'a.png', 'exec'], ['codex', '-s', 'read-only'], ['codex', '-c', 'sandbox_mode="read-only"']]) expect(await decide(unset, 'read-only', argv), argv.join(' ')).toMatchObject(strict);
   });
 
   it('fails the load when a listed rule file disappears', async () => {
