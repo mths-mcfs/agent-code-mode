@@ -137,10 +137,16 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
     const { hooks, notes: hookNotes } = discoverHooks(config, io);
 
     let sandboxMode = config.sandboxMode;
+    let approvalPolicy = config.approvalPolicy;
     if (ctx.sandboxMode !== undefined) {
       const turn = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === ctx.sandboxMode);
       if (turn === undefined) throw new ConfigError(`unknown Codex sandbox mode ${JSON.stringify(ctx.sandboxMode)}`);
-      if (SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(turn) < SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(sandboxMode)) sandboxMode = turn;
+      if (SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(turn) < SANDBOX_MODES_BY_PERMISSIVENESS.indexOf(sandboxMode)) {
+        sandboxMode = turn;
+        // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox
+        // may also ask for approvals the config does not: the policy is unknown, so take the strictest.
+        approvalPolicy = 'untrusted';
+      }
     }
     const allowed = config.requirements?.allowedSandboxModes;
     if (allowed !== undefined && !allowed.includes(sandboxMode)) {
@@ -195,7 +201,7 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
     ]);
 
     const allowlist = config.requirements?.mcpServers;
-    const { mcp, rules: mcpRules } = discoverCodexMcp(config.merged, config.cwd, io.env, 'Codex config.toml', allowlist === undefined ? undefined : { file: config.requirements?.file ?? 'requirements.toml', servers: allowlist }, config.approvalPolicy, io.platform);
+    const { mcp, rules: mcpRules } = discoverCodexMcp(config.merged, config.cwd, io.env, 'Codex config.toml', allowlist === undefined ? undefined : { file: config.requirements?.file ?? 'requirements.toml', servers: allowlist }, approvalPolicy, io.platform);
 
     return {
       host: 'codex',
@@ -208,12 +214,12 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       ...(sandboxMode === 'workspace-write' ? { additionalRoots: unique(config.writableRoots.map((p) => path.resolve(p))) } : {}),
       payload: {
         sandboxMode,
-        approvalPolicy: config.approvalPolicy,
+        approvalPolicy,
         writableRoots: sandboxMode === 'workspace-write' ? writableRoots : [],
         rules: { rules },
         hooks,
         hooksEnabled: config.hooksEnabled,
-        permissionMode: config.approvalPolicy === 'never' ? 'bypassPermissions' : 'default',
+        permissionMode: approvalPolicy === 'never' ? 'bypassPermissions' : 'default',
         codexHome: config.codexHome,
         notes: [...config.notes, ...hookNotes],
         mcpRules,

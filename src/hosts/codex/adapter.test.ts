@@ -491,6 +491,21 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     expect((await policyOf(req, ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ mode: 'sandbox', readOnly: true });
   });
 
+  it('treats the approval policy as untrusted when the turn narrows the sandbox', async () => {
+    const a = adapter({ '/home/u/.codex/config.toml': 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n' });
+    const decide = async (sandboxMode?: string) => {
+      const c = ctx(sandboxMode === undefined ? {} : { sandboxMode });
+      const p = await policyOf(a, c);
+      return { approval: p.payload.approvalPolicy, permissionMode: p.payload.permissionMode, decision: a.checkStatic(bash('python3 -c "print(6*7)"'), c, p) };
+    };
+    for (const narrower of ['read-only', 'workspace-write']) {
+      expect(await decide(narrower), narrower).toMatchObject({ approval: 'untrusted', permissionMode: 'default', decision: { kind: 'ask', reason: expect.stringContaining('approval policy is untrusted') } });
+    }
+    for (const same of ['danger-full-access', undefined]) {
+      expect(await decide(same), String(same)).toEqual({ approval: 'never', permissionMode: 'bypassPermissions', decision: { kind: 'allow' } });
+    }
+  });
+
   it('fails the load when a listed rule file disappears', async () => {
     const a = new CodexHostAdapter({ io: () => ({ ...memoryIo({ argv: ['codex'] }), listFiles: (d: string) => (d === '/home/u/.codex/rules' ? ['gone.rules'] : []) }), stateDir: '/state' });
     expect(await a.loadPolicy(ctx())).toMatchObject({ error: expect.stringContaining('disappeared') });
