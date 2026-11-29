@@ -282,7 +282,7 @@ function exactRuleWords(analysis: BashAnalysis): { words: string[] } | { why: st
     // An option is a path too: after `--`, in a redirection or through a symlink named `-x`, it is a file.
     words.push(value);
     const eq = value.indexOf('=');
-    if (eq !== -1) words.push(...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
+    if (eq !== -1) words.push(value.slice(eq + 1), ...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
     // A short option takes its argument glued on (`sort -o.env`), after any other short options (`-ro.env`).
     else if (/^-[^-]/.test(value)) for (let i = 2; i < value.length; i++) words.push(value.slice(i));
   }
@@ -397,12 +397,14 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
         const segments = value.split('/');
         const stars = segments.filter((seg) => /[*?[]/.test(seg));
         if (stars.length > 1) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
+        const pattern = segments.findIndex((seg) => /[*?[]/.test(seg));
         const at = segments.findIndex((seg) => seg === '*');
-        // `logs/*/` removes every directory in logs, which Claude Code cannot tell apart before it runs.
-        if (at !== -1 && at < segments.length - 1 && segments.slice(at + 1).every((seg) => seg === '')) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
+        // `logs/*/` removes every directory in logs, and `cache/*/../..` climbs from them: neither is known before it runs.
+        const trailing = at !== -1 && at < segments.length - 1 && segments.slice(at + 1).every((seg) => seg === '');
+        if (trailing || segments.slice(pattern + 1).includes('..')) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
         if (at === -1) {
           // A pattern such as `/[e]tc` or `/mnt/d[a]ta` names some entry of the directory before it.
-          const parent = segments.slice(0, segments.findIndex((seg) => /[*?[]/.test(seg))).join('/') || (value.startsWith('/') ? '/' : '.');
+          const parent = segments.slice(0, pattern).join('/') || (value.startsWith('/') ? '/' : '.');
           if (entryMayBeCritical(resolveCommandPath(parent, cwd, policy.home))) return `\`rm ${target.raw}\` may remove a critical path`;
           continue;
         }

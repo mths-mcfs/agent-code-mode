@@ -229,14 +229,17 @@ describe('Bash in bypassPermissions without a sandbox', () => {
   it.skipIf(!posix)('applies a Read deny rule to the file a symlink a command names leads to', async () => {
     const s = await setup({ user: { permissions: { deny: ['Read(./.env)'] } }, mode: 'bypassPermissions', files: { '.env': 'SECRET=1' } });
     await symlink(path.join(s.project, '.env'), path.join(s.project, 'link'));
-    expect(check(s, bash('cat link', s.project))).toBe('allow');
-    expect(await authorize(s, bash('cat link', s.project))).toMatchObject({ kind: 'deny', reason: expect.stringContaining('through a symlink') });
+    await symlink(path.join(s.project, '.env'), path.join(s.project, 'out:secret'));
+    for (const command of ['cat link', 'sort --output=out:secret a.txt']) {
+      expect(check(s, bash(command, s.project)), command).toBe('allow');
+      expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'deny', reason: expect.stringContaining('through a symlink') });
+    }
   });
 
   it('refuses removing a top-level directory written with a trailing slash, and a mounted drive', async () => {
     const s = await setup({ mode: 'bypassPermissions' });
     const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB'];
-    critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/');
+    critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/', 'rm -rf cache/*/../../../project', 'rm -rf cache/[ab]/../..');
     critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B');
     // A Windows path's backslashes are escapes to bash, not separators.
     if (posix) critical.push(`rm -rf ${path.dirname(s.project)}/[p]roject`);
