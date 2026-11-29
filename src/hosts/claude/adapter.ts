@@ -353,8 +353,12 @@ function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, 
 }
 
 const TOP_LEVEL = /^\/[^/]+$/;
-/** A mounted drive or something on it, which Claude Code treats as critical for a recursive or `*` removal. */
-const MOUNTED_DRIVE = /^\/(mnt|media|run\/media|Volumes)\/[^/]/;
+/**
+ * The mounted-drive paths Claude Code treats as critical for a recursive or
+ * `*` removal: a drive and the directories above it, at fixed depths, not
+ * what lies deeper on the drive.
+ */
+const MOUNTED_DRIVE = /^\/(?:Volumes(?:\/[^/]+){1,2}|System\/Volumes(?:\/[^/]+){0,2}|media(?:\/[^/]+){1,3}|run\/media(?:\/[^/]+){0,3}|mnt\/[^/]+|mnt\/[^/]\/[^/]+)$/;
 
 /**
  * A recognized `rm`/`rmdir` removal of a critical path (filesystem root, a
@@ -394,6 +398,8 @@ function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefin
         const stars = segments.filter((seg) => /[*?[]/.test(seg));
         if (stars.length > 1) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
         const at = segments.findIndex((seg) => seg === '*');
+        // `logs/*/` removes every directory in logs, which Claude Code cannot tell apart before it runs.
+        if (at !== -1 && at < segments.length - 1 && segments.slice(at + 1).every((seg) => seg === '')) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
         if (at === -1) {
           // A pattern such as `/[e]tc` or `/mnt/d[a]ta` names some entry of the directory before it.
           const parent = segments.slice(0, segments.findIndex((seg) => /[*?[]/.test(seg))).join('/') || (value.startsWith('/') ? '/' : '.');
