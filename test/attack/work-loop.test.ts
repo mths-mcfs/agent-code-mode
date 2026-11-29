@@ -280,7 +280,7 @@ describe.runIf(posix)('scratch directory, undo and test() through run', () => {
 
     it('is refused when the host would not run the command', async () => {
       lab = makeLab(project);
-      server = await claudeServer(lab, settings);
+      server = await claudeServer(lab, settings, { mode: 'default' });
       const out = await server.run(`try { await test({ command: 'node --test' }); return 'ran'; } catch (e) { return e.name; }`);
       expect(out.result).toBe('PermissionDenied');
     });
