@@ -294,15 +294,16 @@ function exactRuleReach(paths: readonly string[], dirs: readonly string[]): stri
   return sensitive === undefined ? undefined : `${sensitive} is a sensitive file`;
 }
 
-function autoAllowsContained(policy: ClaudePolicy, containment: BashContainment): boolean {
-  return containment.mode === 'sandbox' && policy.sandboxLimitsWrites && (policy.autoAllowSandboxedBash || policy.mode === 'bypassPermissions');
+/** A command no allow rule has to name: bypassPermissions runs any, as Claude Code does, and auto-allow runs any inside a sandbox that limits writes. */
+function autoAllowsBash(policy: ClaudePolicy, containment: BashContainment): boolean {
+  return policy.mode === 'bypassPermissions' || (containment.mode === 'sandbox' && policy.sandboxLimitsWrites && policy.autoAllowSandboxedBash);
 }
 
 function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, policy: ClaudePolicy, containment: BashContainment): Decision {
   const contained = containment.mode === 'sandbox' && policy.sandboxLimitsWrites;
   if (policy.blockReadsOutside) return { kind: 'ask', reason: 'blockReadsOutsideWorkingDirectories is set and the files a shell command reads cannot be established' };
   if (policy.blockWritesOutside && !contained) return { kind: 'ask', reason: "blockWritesOutsideWorkingDirectories is set and the files a shell command writes cannot be established outside Claude's sandbox" };
-  if (autoAllowsContained(policy, containment)) return { kind: 'allow' };
+  if (autoAllowsBash(policy, containment)) return { kind: 'allow' };
   const command = prepared.effect.command.trim();
   const exact = policy.rules.allow.some((r) => r.tool === 'Bash' && r.matcher.type === 'bash' && !r.matcher.spec.includes('*') && r.matcher.spec.trim() === command);
   if (exact) {
@@ -315,7 +316,7 @@ function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, 
     kind: 'ask',
     reason: contained
       ? 'autoAllowBashIfSandboxed is off and no exact Bash allow rule names this command'
-      : "Bash runs only when an exact allow rule names the command or inside Claude's sandbox, and neither applies",
+      : "Bash runs only in bypassPermissions mode, inside Claude's sandbox or when an exact allow rule names the command, and none applies",
   };
 }
 
@@ -902,7 +903,7 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
    */
   async #exactRuleRealReach(view: CallView, snapshot: PolicySnapshot<ClaudePolicy>): Promise<Decision | undefined> {
     const policy = snapshot.payload;
-    if (view.prepared.tool !== 'bash' || view.analysis === undefined || autoAllowsContained(policy, snapshot.bashContainment)) return undefined;
+    if (view.prepared.tool !== 'bash' || view.analysis === undefined || autoAllowsBash(policy, snapshot.bashContainment)) return undefined;
     const named = exactRuleWords(view.analysis);
     if ('why' in named) return undefined;
     const cwd = view.prepared.effect.cwd;
