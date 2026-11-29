@@ -308,11 +308,18 @@ describe('sandbox settings the containment cannot express', () => {
   it.each([
     [{ permissions: { deny: ['Read(./.env)'] }, sandbox: on }, 'deny'],
     [{ permissions: { blockReadsOutsideWorkingDirectories: true }, sandbox: on }, 'deny'],
-    // Without filesystem isolation the sandbox is no containment: only an exact rule approves.
-    [{ permissions: { deny: ['Read(./.env)'] }, sandbox: { ...on, filesystem: { disabled: true } } }, 'ask'],
-    [{ permissions: { deny: ['Read(./.env)'], allow: ['Bash(ls)'] }, sandbox: { ...on, filesystem: { disabled: true } } }, 'allow'],
   ])('with the sandbox on, the exclusions Claude projects into it from %j → bash %s', async (settings, expected) => {
     const s = await setup(settings, 'bypassPermissions');
+    expect(check(s, bash('ls', s.project))).toBe(expected);
+  });
+
+  it.each([
+    // Without filesystem isolation the sandbox is no containment: outside bypassPermissions only an exact rule approves.
+    [{ permissions: { deny: ['Read(./.env)'] }, sandbox: { ...on, filesystem: { disabled: true } } }, 'default', 'ask'],
+    [{ permissions: { deny: ['Read(./.env)'], allow: ['Bash(ls)'] }, sandbox: { ...on, filesystem: { disabled: true } } }, 'default', 'allow'],
+    [{ permissions: { deny: ['Read(./.env)'] }, sandbox: { ...on, filesystem: { disabled: true } } }, 'bypassPermissions', 'allow'],
+  ])('with a sandbox that does not isolate the filesystem, %j in %s → bash %s', async (settings, mode, expected) => {
+    const s = await setup(settings, mode);
     expect(check(s, bash('ls', s.project))).toBe(expected);
   });
 });

@@ -179,6 +179,37 @@ describe('Bash rules', () => {
   });
 });
 
+describe('Bash in bypassPermissions without a sandbox', () => {
+  it.skipIf(!posix)('runs a plain command and one reading an absolute path outside the working directories', async () => {
+    const s = await setup({ mode: 'bypassPermissions' });
+    const outside = path.join(s.base, 'outside.txt');
+    await writeFile(outside, 'outside');
+    for (const command of ['git status', `cat "${outside}"`, 'cat ../outside.txt']) {
+      expect(check(s, bash(command, s.project)), command).toBe('allow');
+      expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'allow' });
+    }
+  });
+
+  it('still applies deny and ask rules, critical removals, uncertain commands and hooks', async () => {
+    const s = await setup({
+      user: { permissions: { deny: ['Bash(rm:*)'], ask: ['Bash(git push *)'] }, ...preHooks('Bash', exampleHook('deny')) },
+      mode: 'bypassPermissions',
+    });
+    expect(check(s, bash('rm a.txt', s.project))).toBe('deny');
+    expect(check(s, bash('git push origin main', s.project))).toBe('ask');
+    expect(check(s, bash('rmdir /tmp', s.project))).toBe('ask');
+    expect(check(s, bash('cat <<EOF\n$(pwd)\nEOF', s.project))).toBe('ask');
+    expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
+    const plain = await setup({ mode: 'default' });
+    expect(check(plain, bash('git status', plain.project))).toBe('ask');
+    const locked = await setup({ mode: 'bypassPermissions', user: { permissions: { disableBypassPermissionsMode: 'disable' } } });
+    expect(check(locked, bash('git status', locked.project))).toBe('ask');
+  });
+});
+
 describe('Bash parity with the host', () => {
   it('auto-allows sandboxed commands only when autoAllowBashIfSandboxed is set to true, not when it is missing', async () => {
     const kinds: Record<string, string> = {};
@@ -327,7 +358,7 @@ describe('permission modes (no rule matches)', () => {
     plan: { readIn: 'allow', readOut: 'ask', writeIn: 'deny', writeOut: 'deny', editIn: 'deny', bash: 'deny', grepIn: 'allow', globIn: 'allow' },
     dontAsk: { readIn: 'allow', readOut: 'deny', writeIn: 'deny', writeOut: 'deny', editIn: 'deny', bash: 'deny', grepIn: 'allow', globIn: 'allow' },
     auto: { readIn: 'allow', readOut: 'ask', writeIn: 'allow', writeOut: 'ask', editIn: 'allow', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
-    bypassPermissions: { readIn: 'allow', readOut: 'allow', writeIn: 'allow', writeOut: 'allow', editIn: 'allow', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
+    bypassPermissions: { readIn: 'allow', readOut: 'allow', writeIn: 'allow', writeOut: 'allow', editIn: 'allow', bash: 'allow', grepIn: 'allow', globIn: 'allow' },
     'not-a-mode': { readIn: 'allow', readOut: 'ask', writeIn: 'ask', writeOut: 'ask', editIn: 'ask', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
   };
   for (const [mode, expected] of Object.entries(cases)) {
