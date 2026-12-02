@@ -1,0 +1,236 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import type { Decision, PreparedCall, SessionContext } from '../../core/types.js';
+import { CodexHostAdapter } from './adapter.js';
+import { nodeConfigIo } from './config.js';
+import { commandHookHash } from './hooks.js';
+import { activeVersions, pluginContentHash } from './plugins.js';
+
+const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'acm-codex-plugins-')));
+afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+const ID = 'guard@example';
+const COMMAND = 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"';
+const HOOKS = `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":${JSON.stringify(COMMAND)},"timeout":30}]}]}}\n`;
+const GUARD = `#!/bin/sh
+case "$(cat)" in
+  *'"rm '*) echo "rm blocked: $PLUGIN_ROOT $CLAUDE_PLUGIN_ROOT $PLUGIN_DATA $CLAUDE_PLUGIN_DATA" >&2; exit 2 ;;
+esac
+`;
+const PLUGIN: Readonly<Record<string, string>> = {
+  '.codex-plugin/plugin.json': '{"name":"guard","version":"1.0.0"}\n',
+  'hooks/hooks.json': HOOKS,
+  'hooks/guard.sh': GUARD,
+  'hooks-extra/note.txt': 'sorts between hooks and hooks.txt\n',
+  'hooks.txt': '',
+  'é.txt': 'é\n',
+  '__pycache__/guard.pyc': 'skipped',
+  'lib/guard.pyc': 'skipped',
+};
+// What `hooks/list` of codex-cli 0.172.0 returns as the hook's currentHash for PLUGIN: `<declaration>/<contents>`.
+const CODEX_DECLARATION_HASH = 'sha256:5d8dda4ea84b0bd0e4b77e50d3b04bcdece9d52e4e7c01785ee6a606fbe8a790';
+const CODEX_CONTENT_HASH = 'sha256:1b2f885451a2358a343e204b9bae94209cec28422967f0dcd817cf8eb1648646';
+
+type Files = Readonly<Record<string, string>>;
+
+function install(home: string, files: Files, { id = ID, version = '1.0.0' } = {}): string {
+  const [plugin = '', marketplace = ''] = id.split('@');
+  const root = path.join(home, 'plugins', 'cache', marketplace, plugin, version);
+  mkdirSync(path.join(root, 'empty'), { recursive: true });
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    writeFileSync(path.join(root, rel), text);
+  }
+  return root;
+}
+
+const enable = (id = ID, enabled = true): string => `[plugins."${id}"]\nenabled = ${enabled}\n`;
+const state = (fields: Record<string, string | boolean>, { id = ID, source = 'hooks/hooks.json' } = {}): string =>
+  `[hooks.state."${id}:${source}:pre_tool_use:0:0"]\n${Object.entries(fields).map(([k, v]) => `${k} = ${JSON.stringify(v)}\n`).join('')}`;
+const APPROVAL = { trusted_hash: CODEX_DECLARATION_HASH, trusted_content_hash: CODEX_CONTENT_HASH };
+const contents = (root: string): string => pluginContentHash(nodeConfigIo(), root) ?? 'none';
+
+let homes = 0;
+function codexHome(config: string, name = `home${homes++}`): string {
+  const home = path.join(base, name);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(path.join(home, 'config.toml'), config);
+  return home;
+}
+
+const ctx: SessionContext = { host: 'codex', cwd: base, roots: [], permissionMode: 'default', sources: {} };
+const bash = (command: string): PreparedCall => ({ id: 'c1', tool: 'bash', args: { command }, effect: { command, shell: { path: '/bin/bash', args: ['-c'] }, cwd: base, timeoutMs: 1000, containment: { mode: 'none' } } });
+
+/** Loads the policy of `home` and returns what authorizes a command under it. */
+async function session(home: string, { argv = ['codex'], requirements = '' } = {}): Promise<(command: string) => Promise<Decision>> {
+  const systemDir = path.join(home, 'etc');
+  mkdirSync(systemDir, { recursive: true });
+  writeFileSync(path.join(systemDir, 'requirements.toml'), requirements);
+  const io = { ...nodeConfigIo({ CODEX_HOME: home }), home: path.join(home, 'user'), systemDir, parentArgv: () => argv };
+  const adapter = new CodexHostAdapter({ io: () => io, hookEnv: { ...process.env, SHELL: '/bin/sh' }, stateDir: path.join(home, 'state') });
+  const policy = await adapter.loadPolicy(ctx);
+  if ('error' in policy) throw new Error(policy.error);
+  return (command) => adapter.authorize(bash(command), ctx, policy, new AbortController().signal);
+}
+
+const ALLOW = { kind: 'allow' };
+const unverified = (reason: string) => ({ kind: 'deny', source: 'unsupported-config', reason: expect.stringContaining(reason) });
+
+describe('activeVersions', () => {
+  it.each<[string, string[], string[]]>([
+    ['nothing installed', [], []],
+    ['names Codex rejects', ['.', '..', 'a b', '1.0.0'], ['1.0.0']],
+    ['"local" over any version', ['9.0.0', 'local', 'abc'], ['local']],
+    ['semver by number, not as text', ['9.0.0', '10.0.0', '2.0.0'], ['10.0.0']],
+    ['one pre-release', ['1.0.0-beta.1'], ['1.0.0-beta.1']],
+    ['names that are not semver, as text', ['abc', 'abd', '12ab'], ['abd']],
+    ['semver mixed with other names', ['1.0.0', 'abc'], ['1.0.0', 'abc']],
+    ['several with a pre-release', ['1.0.0-beta.1', '1.0.0'], ['1.0.0-beta.1', '1.0.0']],
+    ['leading zeros, which semver rejects', ['01.0.0', '1.0.0'], ['01.0.0', '1.0.0']],
+  ])('%s', (_name, names, expected) => {
+    expect(activeVersions(names)).toEqual(expected);
+  });
+});
+
+describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
+  it('computes the hashes Codex computes', () => {
+    const root = install(codexHome(''), PLUGIN);
+    expect(commandHookHash({ matcher: 'Bash', command: COMMAND, timeoutSec: 30, async: false })).toBe(CODEX_DECLARATION_HASH);
+    expect(contents(root)).toBe(CODEX_CONTENT_HASH);
+    symlinkSync('hooks.txt', path.join(root, 'link.txt'));
+    expect(pluginContentHash(nodeConfigIo(), root)).toBeUndefined();
+  });
+
+  it('allows calls when the enabled plugins have no hooks or are not installed', async () => {
+    const home = codexHome(enable() + enable('missing@example') + enable('not a plugin id'));
+    install(home, { '.codex-plugin/plugin.json': '{"name":"guard"}' });
+    expect(await (await session(home))('rm x')).toEqual(ALLOW);
+  });
+
+  it('runs an approved hook, which allows one call and denies another', async () => {
+    const home = codexHome(enable() + state(APPROVAL));
+    const root = install(home, PLUGIN);
+    const data = path.join(home, 'plugins', 'data', 'guard-example');
+    const authorize = await session(home);
+    expect(await authorize('ls')).toEqual(ALLOW);
+    expect(await authorize('rm x')).toEqual({ kind: 'deny', source: 'hook', reason: `rm blocked: ${root} ${root} ${data} ${data}` });
+  });
+
+  it('replaces the plugin variables in the command itself', async () => {
+    const names = ['PLUGIN_ROOT', 'CLAUDE_PLUGIN_ROOT', 'PLUGIN_DATA', 'CLAUDE_PLUGIN_DATA'];
+    // Single quotes: the shell expands nothing. `$&` would be special in a replacement string.
+    const command = `echo '${[...names, 'HOME'].map((n) => `\${${n}}`).join(' ')}' >&2; exit 2`;
+    const home = codexHome('', 'home$&');
+    const root = install(home, { 'hooks/hooks.json': JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }) });
+    const hash = commandHookHash({ matcher: undefined, command, timeoutSec: 600, async: false });
+    writeFileSync(path.join(home, 'config.toml'), enable() + state({ trusted_hash: hash, trusted_content_hash: contents(root) }));
+    const data = path.join(home, 'plugins', 'data', 'guard-example');
+    expect(await (await session(home))('ls')).toEqual({ kind: 'deny', source: 'hook', reason: `${root} ${root} ${data} ${data} \${HOME}` });
+  });
+
+  it.each<[string, string, object]>([
+    ['never approved: Codex skips the hook', '', ALLOW],
+    ['only a content hash: not an approval', state({ trusted_content_hash: CODEX_CONTENT_HASH }), ALLOW],
+    ['approved, then turned off', state({ ...APPROVAL, enabled: false }), ALLOW],
+    ['another declaration was approved', state({ ...APPROVAL, trusted_hash: 'sha256:other' }), unverified('changed after it was approved')],
+    ['an approval from before content hashes', state({ trusted_hash: CODEX_DECLARATION_HASH }), unverified('does not cover the contents')],
+    ['other contents were approved', state({ ...APPROVAL, trusted_content_hash: 'sha256:other' }), unverified('contents of its plugin changed')],
+    ['an approval that cannot be parsed', state({ ...APPROVAL, enabled: 'yes' }), unverified('could not be parsed')],
+  ])('approval: %s', async (_name, approval, expected) => {
+    const home = codexHome(enable() + approval);
+    install(home, PLUGIN);
+    // `ls` is a call the hook itself would allow.
+    expect(await (await session(home))('ls')).toMatchObject(expected);
+  });
+
+  it('checks the contents again at every call', async () => {
+    const home = codexHome(enable() + state(APPROVAL));
+    const root = install(home, PLUGIN);
+    const authorize = await session(home);
+    expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+    writeFileSync(path.join(root, 'hooks', 'guard.sh'), 'exit 0\n');
+    expect(await authorize('rm x')).toMatchObject(unverified('contents of its plugin changed'));
+    writeFileSync(path.join(root, 'hooks', 'guard.sh'), GUARD);
+    expect(await authorize('ls')).toEqual(ALLOW);
+    symlinkSync('/dev/null', path.join(root, 'link'));
+    expect(await authorize('ls')).toMatchObject(unverified('contents of its plugin changed'));
+  });
+
+  it('does not let --dangerously-bypass-hook-trust stand for a plugin approval', async () => {
+    const argv = ['codex', '--dangerously-bypass-hook-trust'];
+    const home = codexHome(enable());
+    install(home, PLUGIN);
+    expect(await (await session(home, { argv }))('ls')).toMatchObject(unverified('no approval'));
+    writeFileSync(path.join(home, 'config.toml'), enable() + state(APPROVAL));
+    expect(await (await session(home, { argv }))('ls')).toEqual(ALLOW);
+    expect(await (await session(home, { argv }))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it('runs the hooks of the active version only, and refuses the load when it is unclear', async () => {
+    const home = codexHome(enable() + state(APPROVAL));
+    install(home, { 'hooks/hooks.json': HOOKS }, { version: '9.0.0' });
+    install(home, PLUGIN, { version: '10.0.0' });
+    expect(await (await session(home))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+    // A link to a version is not a version.
+    symlinkSync('10.0.0', path.join(home, 'plugins', 'cache', 'example', 'guard', 'latest'));
+    expect(await (await session(home))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+    install(home, PLUGIN, { version: '10.0.0-beta.1' });
+    await expect(session(home)).rejects.toThrow('unclear which installed version');
+    install(home, { '.codex-plugin/plugin.json': '{"name":"guard"}' }, { version: 'local' });
+    expect(await (await session(home))('rm x')).toEqual(ALLOW);
+  });
+
+  it.each<[string, string, string, object]>([
+    ['disabled in the config', 'guard@example', enable('guard@example', false), ALLOW],
+    ['not in the config', 'guard@example', '', unverified('does not enable its plugin')],
+    ['from an account marketplace, disabled in the config', 'guard@openai-curated-remote', enable('guard@openai-curated-remote', false), unverified('does not enable its plugin')],
+  ])('installed but not enabled, with an approved hook: %s', async (_name, id, config, expected) => {
+    const home = codexHome(config + state(APPROVAL, { id }));
+    install(home, PLUGIN, { id });
+    // Versions that cannot be ordered do not refuse the load here.
+    install(home, PLUGIN, { id, version: '1.0.0-beta.1' });
+    expect(await (await session(home))('ls')).toMatchObject(expected);
+    writeFileSync(path.join(home, 'config.toml'), config);
+    expect(await (await session(home))('ls')).toEqual(ALLOW);
+  });
+
+  it.each<[string, unknown, Files, string]>([
+    ['a path', './.codex/pre.json', { '.codex/pre.json': HOOKS }, '.codex/pre.json'],
+    ['several paths', ['./a.json', './b/c.json'], { 'a.json': '{"hooks":{}}', 'b/c.json': HOOKS }, 'b/c.json'],
+    ['inline hooks', JSON.parse(HOOKS), {}, 'plugin.json#hooks[0]'],
+    ['several inline hooks', [{ hooks: {} }, JSON.parse(HOOKS)], {}, 'plugin.json#hooks[1]'],
+  ])('finds hooks a manifest declares as %s', async (_name, hooks, files, source) => {
+    const home = codexHome('');
+    const root = install(home, { '.claude-plugin/plugin.json': JSON.stringify({ name: 'guard', hooks }), 'hooks/guard.sh': GUARD, ...files });
+    writeFileSync(path.join(home, 'config.toml'), enable() + state({ ...APPROVAL, trusted_content_hash: contents(root) }, { source }));
+    const authorize = await session(home);
+    expect(await authorize('ls')).toEqual(ALLOW);
+    expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it.each<[string, Files]>([
+    ['a hooks file in another format', { 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
+    ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./hooks.json"}' }],
+  ])('refuses the load for hooks it cannot read only when one is approved: %s', async (_name, files) => {
+    const home = codexHome(enable());
+    install(home, files);
+    expect(await (await session(home))('ls')).toEqual(ALLOW);
+    writeFileSync(path.join(home, 'config.toml'), enable() + state(APPROVAL));
+    await expect(session(home)).rejects.toThrow('cannot read the hooks of plugin "guard@example"');
+  });
+
+  it('skips what Codex skips: paths outside the plugin, folders and files that are not JSON', async () => {
+    const home = codexHome(enable() + state(APPROVAL));
+    install(home, { '.codex-plugin/plugin.json': '{"hooks":["../x.json","/x.json","x.json","./hooks"]}', 'hooks/hooks.json': '{' });
+    expect(await (await session(home))('ls')).toEqual(ALLOW);
+    expect(await (await session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] }))('ls')).toEqual(ALLOW);
+  });
+
+  it('ignores plugins when only managed hooks may run', async () => {
+    const home = codexHome(enable() + state(APPROVAL));
+    install(home, PLUGIN);
+    expect(await (await session(home, { requirements: 'allow_managed_hooks_only = true\n' }))('rm x')).toEqual(ALLOW);
+  });
+});

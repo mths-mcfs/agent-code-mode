@@ -129,6 +129,10 @@ export interface ConfigIo {
   entry(p: string): FsEntry | undefined;
   /** Names of the regular files in `dir` (symlinks not followed); [] when `dir` does not exist; throws otherwise. */
   listFiles(dir: string): string[];
+  /** Entries of `dir`, `isDirectory` without following links; [] when `dir` does not exist or is not a directory; throws otherwise. */
+  listDir(dir: string): { readonly name: string; readonly isDirectory: boolean }[];
+  /** The file's bytes, or undefined when it does not exist. */
+  readBytes(file: string): Buffer | undefined;
   /** The parent Codex process argv, or undefined when it cannot be read (test IO only: the real IO throws instead). */
   parentArgv(): readonly string[] | undefined;
 }
@@ -253,6 +257,22 @@ export function nodeConfigIo(env: Readonly<Record<string, string | undefined>> =
       } catch (err) {
         if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return [];
         throw new ConfigError(`cannot list ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    listDir(dir) {
+      try {
+        return readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, isDirectory: e.isDirectory() }));
+      } catch (err) {
+        if (isMissing(err)) return [];
+        throw new ConfigError(`cannot list ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    readBytes(file) {
+      try {
+        return readFileSync(file);
+      } catch (err) {
+        if (isMissing(err)) return undefined;
+        throw new ConfigError(`cannot read ${file}: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
     isDir(dir) {
