@@ -300,6 +300,17 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
+  it('ignores a stale hooks/hooks.json approval once a current inline hook approval establishes the active source', async () => {
+    const home = codexHome('');
+    const root = install(home, { '.codex-plugin/plugin.json': JSON.stringify({ name: 'guard', hooks: JSON.parse(HOOKS) }), 'hooks/hooks.json': HOOKS, 'hooks/guard.sh': GUARD });
+    const staleDefault = state({ ...APPROVAL, trusted_content_hash: 'sha256:old-bundle' }, { source: 'hooks/hooks.json' });
+    const currentInline = state({ ...APPROVAL, trusted_content_hash: contents(root) }, { source: 'plugin.json#hooks[0]' });
+    writeFileSync(path.join(home, 'config.toml'), enable() + staleDefault + currentInline);
+    const authorize = await session(home);
+    expect(await authorize('ls')).toEqual(ALLOW);
+    expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
   it.each<[string, Files]>([
     ['a hooks file in another format', { '.codex-plugin/plugin.json': '{}', 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
     ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./a%20b.json"}' }],

@@ -318,7 +318,17 @@ function appendPluginHooks(out: HookHandler[], states: HookStates, config: Codex
   const declared = new Set<string>();
   const plugins = candidatePlugins(config, io);
   for (const plugin of plugins) {
+    const inlinePrefix = `${plugin.id}:plugin.json#hooks[`;
+    const defaultSource = `${plugin.id}:hooks/hooks.json`;
+    const hasBoth = plugin.sources.some((s) => s.keySource.startsWith(inlinePrefix)) && plugin.sources.some((s) => s.keySource === defaultSource);
+    const contents = hasBoth && states.readable ? plugin.contentHash() : undefined;
+    const currentApproval = (prefix: string): boolean =>
+      contents !== undefined && [...states.states].some(([key, s]) => key.startsWith(prefix) && s.enabled !== false && s.trusted_hash !== undefined && s.trusted_content_hash === contents);
+    const skipDefault = currentApproval(inlinePrefix);
+    const skipInline = !skipDefault && currentApproval(`${defaultSource}:`);
     for (const s of plugin.sources) {
+      if (skipDefault && s.keySource === defaultSource) continue;
+      if (skipInline && s.keySource.startsWith(inlinePrefix)) continue;
       const groups = EventsSchema.safeParse(s.events ?? {});
       const problem = s.problem ?? (groups.success ? undefined : (groups.error.issues[0]?.message ?? 'invalid'));
       // Otherwise only an approved hook could run, and the check below finds it missing.
