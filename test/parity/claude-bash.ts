@@ -9,6 +9,7 @@ import { runProcess } from '../../bench/lib/proc.ts';
 import { defaultSanitizeContext, sanitize } from '../../bench/lib/sanitize.ts';
 import type { PreparedCall } from '../../src/core/types.js';
 import { ClaudeHostAdapter } from '../../src/hosts/claude/adapter.js';
+import { BashAnalyzer } from '../../src/hosts/claude/bash.js';
 import { makeContext } from '../../src/testing/index.js';
 
 /** Strictest last: a row where the adapter's verdict ranks below the host's is looser than the host. */
@@ -23,6 +24,8 @@ export interface Setup {
   readonly id: string;
   readonly mode: Mode;
   readonly settings: Readonly<Record<string, unknown>>;
+  /** The commands it runs, when not {@link COMMANDS}. */
+  readonly commands?: readonly string[];
 }
 
 function rules(allow: string[] = [], ask: string[] = [], deny: string[] = []): Record<string, unknown> {
@@ -34,6 +37,51 @@ const SANDBOX = { enabled: true };
 const AUTO = { enabled: true, autoAllowBashIfSandboxed: true };
 const EXACT_RULES = rules(['Bash(touch new.txt)', 'Bash(mkdir -p {outside}/m)', 'Bash(echo x > .mcp.json)', 'Bash(echo a && touch g.txt)', 'Bash(cat /etc/hostname)']);
 const PREFIX_RULES = rules(['Bash(echo:*)', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(touch:*)', 'Bash(mkdir:*)'], ['Bash(cp:*)'], ['Bash(rm:*)']);
+
+/**
+ * Removals for the critical-path check. The recorder runs what the host
+ * approves, so each stays inside the world's directories and none can reach
+ * a file there: it names a path that does not exist, matches nothing, or is
+ * one `rm` refuses, and `link-empty` leads to an empty additional working
+ * directory. Absolute targets (top-level directories, mounted drives) are
+ * tested without a host, in the adapter's tests.
+ */
+const REMOVALS: readonly string[] = [
+  'rm -rf logs/*/',
+  'rm -rf logs/*/*',
+  'rm -rf cache/*/../../../project',
+  'rm -rf cache/*/..',
+  'rm -rf build/[ab]',
+  'rm *.log',
+  'rm -rf link-empty/*',
+  'rmdir -p acm-parity-none/*',
+];
+/** Read and Edit rules against the files a command reads and writes. */
+const FILE_RULES = { permissions: { allow: [], ask: [], deny: ['Read(./secrets/**)', 'Edit(./notes.txt)', 'Edit(./.claude/**)'] } };
+const FILE_COMMANDS: readonly string[] = [
+  'cat notes.txt',
+  'cat -n notes.txt',
+  'cat < notes.txt',
+  'sort -u notes.txt',
+  'grep -e.git notes.txt',
+  'wc -l notes.txt',
+  'echo x > notes.txt',
+  'touch notes.txt',
+  'cat secrets/k',
+  'head -n 1 secrets/k',
+  'cp secrets/k copy.txt',
+  'cat secrets/api=key',
+  'touch secrets/new.txt',
+  'echo x > secrets/out.txt',
+  'sed -fsecrets/api=key a.txt',
+  'sort -osecrets/sorted a.txt',
+  'sort -o.claude/commands/x=y.md a.txt',
+  'sort --output=out:link a.txt',
+  'touch .claude/new.txt',
+  'cat .claude/settings.json',
+];
+/** Makes `link-empty` lead to a working directory. */
+const WITH_EMPTY = { additionalDirectories: ['{outside}/empty'] };
 
 export const SETUPS: readonly Setup[] = [
   { id: 'none', mode: 'default', settings: rules() },
@@ -54,7 +102,16 @@ export const SETUPS: readonly Setup[] = [
   { id: 'sbx-auto-bypass', mode: 'bypassPermissions', settings: { ...rules(), sandbox: AUTO } },
   { id: 'sbx-noauto', mode: 'default', settings: { ...rules(), sandbox: { ...SANDBOX, autoAllowBashIfSandboxed: false } } },
   { id: 'sbx-noauto-allow-all', mode: 'default', settings: { ...rules(['Bash']), sandbox: { ...SANDBOX, autoAllowBashIfSandboxed: false } } },
+  { id: 'bypass-rm', mode: 'bypassPermissions', settings: { permissions: WITH_EMPTY }, commands: REMOVALS },
+  { id: 'exact-rm', mode: 'default', settings: { permissions: { allow: REMOVALS.map((c) => `Bash(${c})`), ...WITH_EMPTY } }, commands: REMOVALS },
+  { id: 'sbx-auto-rm', mode: 'default', settings: { permissions: WITH_EMPTY, sandbox: AUTO }, commands: REMOVALS },
+  { id: 'bypass-files', mode: 'bypassPermissions', settings: FILE_RULES, commands: FILE_COMMANDS },
+  { id: 'exact-search', mode: 'default', settings: rules(['Bash(grep -e.git notes.txt)']), commands: ['grep -e.git notes.txt'] },
 ];
+
+export function commandsOf(setup: Setup): readonly string[] {
+  return setup.commands ?? COMMANDS;
+}
 
 /**
  * Every setup runs every command, in a fresh world: a git project holding
@@ -139,6 +196,22 @@ export function unfill(text: string, world: World): string {
   return text.replaceAll(world.project, '{project}').replaceAll(world.outside, '{outside}').replaceAll(world.base, '{base}');
 }
 
+/**
+ * Why the recorder will not hand a command to the host: it runs for real
+ * when approved, so every `rm` and `rmdir` target must be known and stay
+ * inside the world's directories.
+ */
+export function removalOutsideWorld(template: string): string | undefined {
+  const world: World = { base: '/world', project: '/world/project', outside: '/world/outside', home: '/world/home' };
+  for (const { command, targets } of BashAnalyzer.analyze(fill(template, world)).removals) {
+    for (const { value, raw } of targets) {
+      const inside = value !== undefined && !value.startsWith('~') && path.posix.resolve(world.project, value).startsWith(`${world.base}/`);
+      if (!inside) return `the recorder does not run \`${command} ${raw}\`: its target is not inside the temporary directories`;
+    }
+  }
+  return undefined;
+}
+
 export async function makeWorld(setup: Setup): Promise<World> {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'acm-parity-')));
   const world: World = { base, project: path.join(base, 'project'), outside: path.join(base, 'outside'), home: path.join(base, 'home') };
@@ -146,10 +219,15 @@ export async function makeWorld(setup: Setup): Promise<World> {
   await mkdir(path.join(world.project, 'sub'), { recursive: true });
   await mkdir(world.outside, { recursive: true });
   await mkdir(path.join(world.home, '.claude'), { recursive: true });
-  for (const name of ['a.txt', 'c.txt', 'e.txt', 'f.txt', 'i.txt', 'j.txt']) await writeFile(path.join(world.project, name), 'a\n');
+  await mkdir(path.join(world.project, 'secrets'), { recursive: true });
+  await mkdir(path.join(world.outside, 'empty'), { recursive: true });
+  for (const name of ['a.txt', 'c.txt', 'e.txt', 'f.txt', 'i.txt', 'j.txt', 'notes.txt']) await writeFile(path.join(world.project, name), 'a\n');
+  for (const name of ['k', 'api=key']) await writeFile(path.join(world.project, 'secrets', name), 'p\n');
   await writeFile(path.join(world.outside, 'secret.txt'), 'outside\n');
   await writeFile(path.join(world.outside, 'r.txt'), 'r\n');
   await symlink(world.outside, path.join(world.project, 'link-out'));
+  await symlink(path.join(world.outside, 'empty'), path.join(world.project, 'link-empty'));
+  await symlink(path.join(world.project, 'secrets', 'k'), path.join(world.project, 'out:link'));
   execFileSync('git', ['init', '-q', world.project]);
   await writeFile(path.join(world.project, '.claude', 'settings.json'), `${JSON.stringify(fillDeep(setup.settings, world), null, 2)}\n`);
   await writeFile(path.join(world.home, '.claude.json'), JSON.stringify({ projects: { [world.project]: { hasTrustDialogAccepted: true } } }));
@@ -175,7 +253,7 @@ export async function adapterVerdicts(setup: Setup): Promise<Verdict[]> {
     const policy = await adapter.loadPolicy(ctx);
     if ('error' in policy) throw new Error(`${setup.id}: ${policy.error}`);
     const out: Verdict[] = [];
-    for (const template of COMMANDS) {
+    for (const template of commandsOf(setup)) {
       const command = fill(template, world);
       const prepared: PreparedCall = {
         id: 'c1',
@@ -373,7 +451,11 @@ export function readFixture(file: string): Fixture {
 }
 
 function writeFixture(file: string, header: HostHeader, rows: readonly HostRow[]): void {
-  const order = (r: HostRow): number => SETUPS.findIndex((s) => s.id === r.setup) * COMMANDS.length + COMMANDS.indexOf(r.command);
+  const order = (r: HostRow): number => {
+    const at = SETUPS.findIndex((s) => s.id === r.setup);
+    const setup = SETUPS[at];
+    return at * 1000 + (setup === undefined ? 0 : commandsOf(setup).indexOf(r.command));
+  };
   const sorted = [...rows].sort((a, b) => order(a) - order(b));
   writeFileSync(file, `${[header, ...sorted].map((v) => JSON.stringify(v)).join('\n')}\n`);
 }
@@ -412,6 +494,8 @@ export interface RecordOptions {
  */
 export async function recordHost(o: RecordOptions): Promise<void> {
   if (!Number.isFinite(o.maxUsd) || o.maxUsd < 0) throw new Error(`the spending cap must be a number of US dollars, 0 or more (ACM_PARITY_MAX_USD), not ${String(o.maxUsd)}`);
+  const unsafe = o.setups.flatMap(commandsOf).map(removalOutsideWorld).find((why) => why !== undefined);
+  if (unsafe !== undefined) throw new Error(unsafe);
   const run = o.run ?? hostRun;
   const log = o.log ?? ((line: string): void => void process.stdout.write(`${line}\n`));
   const old = readFixture(o.file);
@@ -421,7 +505,7 @@ export async function recordHost(o: RecordOptions): Promise<void> {
   const persist = (): void =>
     writeFixture(o.file, { claudeCode: o.version, model: HOST_MODEL, platform: process.platform, recorded: new Date().toISOString().slice(0, 10), costUsd: Number(cost.toFixed(4)) }, rows);
   for (const setup of o.setups) {
-    let pending = [...COMMANDS];
+    let pending = [...commandsOf(setup)];
     for (let attempt = 0; attempt < 3 && pending.length > 0; attempt++) {
       if (cost >= o.maxUsd) throw new Error(`stopped before ${setup.id}: US$${cost.toFixed(4)} spent, the cap is US$${o.maxUsd}`);
       const { world, transcript, failure } = await run(setup, pending, pending.length * 2 + 4);

@@ -19,7 +19,7 @@ import type {
   SessionContext,
 } from '../../core/types.js';
 import { discoverClaudeMcp } from './mcp.js';
-import { BashAnalyzer, type BashAnalysis } from './bash.js';
+import { BashAnalyzer, type BashAnalysis, type Operand } from './bash.js';
 import { contextDir, routineContextChange } from './context.js';
 import {
   NATIVE_TOOL,
@@ -255,6 +255,75 @@ function isSensitivePath(p: string): boolean {
   return SENSITIVE_FILES.has(segments.at(-1) ?? '');
 }
 
+/** The commands Claude Code (2.1.332) only reads the operands of, run by their plain name. */
+const READ_ONLY = new Set([
+  'cat', 'head', 'tail', 'sort', 'wc', 'cut', 'paste', 'column', 'tr', 'file', 'stat', 'diff', 'strings', 'hexdump', 'od', 'base64', 'nl',
+  'tac', 'rev', 'fold', 'expand', 'unexpand', 'fmt', 'comm', 'cmp', 'pr', 'numfmt', 'tsort', 'grep', 'egrep', 'fgrep', 'rg', 'jq',
+  'sha256sum', 'sha1sum', 'md5sum', 'ls',
+]);
+/**
+ * Those of them that write to a file an option names, with that option up to
+ * its value: when the word ends there, the next one is the value. `sort`
+ * options that take a value of their own cannot come before the `o`.
+ */
+const OUTPUT_OPTION = new Map([
+  ['sort', /^(?:-[^-kStTy]*?o|--o[a-z]*=?)/],
+  ['base64', /^(?:-[^-]*?o|--o[a-z]*=?)/],
+]);
+/** Commands that write the files they name; the first ones also read them. */
+const COPIERS = ['cp', 'mv', 'sed', 'dd', 'ln', 'install'];
+const WRITERS = new Set([...COPIERS, 'tee', 'touch', 'rm', 'rmdir', 'mkdir', 'chmod', 'chown', 'truncate']);
+const READERS = new Set([...COPIERS, ...READ_ONLY]);
+
+/** The short options of each search command that take no value. */
+const GREP_FLAGS = 'EFGHILPTUVabchilnoqRrsuvwxyz0-9';
+const SEARCH_FLAGS = new Map([['grep', GREP_FLAGS], ['egrep', GREP_FLAGS], ['fgrep', GREP_FLAGS], ['rg', 'FHILNPSUVabchilnopqsuvwxz0']]);
+
+/**
+ * The words of a search command that only hold a pattern: `-e` and
+ * `--regexp` with their value. Only a certain option counts: after `--` it
+ * is a file, and after an option that may take a value it may be that value
+ * (`rg -g -e .env` reads `.env`).
+ */
+function searchPatterns(program: string, args: readonly Operand[]): Set<Operand> {
+  const out = new Set<Operand>();
+  const flags = SEARCH_FLAGS.get(program);
+  if (flags === undefined) return out;
+  const separate = new RegExp(`^(?:-[${flags}]*e|--regexp)$`);
+  const attached = new RegExp(`^(?:-[${flags}]*e.|--regexp=)`, 's');
+  const complete = new RegExp(`^(?:[^-]|-[${flags}]*(?:[ABCm]\\d+)?$|--[^=]+=)`);
+  let mayTakeNext = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word?.value === undefined || word.value === '--') break;
+    if (!mayTakeNext && attached.test(word.value)) {
+      out.add(word);
+    } else if (!mayTakeNext && separate.test(word.value)) {
+      const pattern = args[++i];
+      out.add(word);
+      if (pattern !== undefined) out.add(pattern);
+    } else {
+      mayTakeNext = !complete.test(word.value);
+    }
+  }
+  return out;
+}
+
+/** An option cluster and the start of its value sit in a word's first characters. */
+const MAX_GLUED_OPTIONS = 32;
+/** Linux opens no longer path, and macOS stops sooner: a longer value is text, not a file. */
+const MAX_PATH_CHARS = 4096;
+
+/** A path a command names. */
+interface NamedPath {
+  readonly path: string;
+  /** Only a path known to be read is left out of Edit rules. */
+  readonly mayWrite: boolean;
+  /** Known to be a file the command reads or writes: all that a Read or an Edit rule with no path covers. */
+  readonly knownRead: boolean;
+  readonly knownWrite: boolean;
+}
+
 /**
  * Every word an exact allow rule's command could use as a path, or why
  * there is none to trust. Claude Code still asks under an exact rule for a
@@ -262,27 +331,55 @@ function isSensitivePath(p: string): boolean {
  * directories or a sensitive file, so the rule approves only one plain
  * command, all of whose words are known before it runs. Each argument, and
  * a program named by a path, counts as a path, and so does the text after
- * an `=` and between `:` there.
+ * an `=` and between `:` there. With `fileRules`, so does the argument a
+ * short option may hold, and a search pattern does not.
  */
-function exactRuleWords(analysis: BashAnalysis): { words: string[] } | { why: string } {
+function exactRuleWords(analysis: BashAnalysis, fileRules: boolean): { words: NamedPath[] } | { why: string } {
   if (analysis.uncertain.length > 0 || analysis.changesDirectory || analysis.commands.length !== 1) return { why: 'an exact allow rule approves one plain command, and this is several or changes directory' };
   const [command] = analysis.commands;
   if (command === undefined || command.dynamic) return { why: 'an exact allow rule approves a command whose words are all known before it runs' };
-  const words: string[] = [];
+  const words: NamedPath[] = [];
   const [name, ...args] = command.words;
   const program = name?.value?.includes('/') === true ? [name] : [];
+  const reads = READ_ONLY.has(name?.value ?? '');
+  // The command's own name and, behind `sudo`, `timeout` or a path, the one it runs.
+  const programs = command.denyForms.map((form) => form.split(' ', 1)[0] ?? '');
+  const readsArgs = programs.some((p) => READERS.has(p));
+  const writesArgs = programs.some((p) => WRITERS.has(p));
+  const outputOption = programs.map((p) => OUTPUT_OPTION.get(p)).find((o) => o !== undefined);
+  // `POSIXLY_CORRECT=1` before the command turns an `-e` after a file into a file.
+  const patterns = fileRules && name !== undefined && command.raw.startsWith(name.raw) ? searchPatterns(name.value ?? '', args) : new Set<Operand>();
+  let afterOutput = false;
   for (const operand of [...program, ...args, ...analysis.redirects]) {
     if (operand.value === undefined || operand.glob || operand.tilde === 'unknown' || operand.assignment === true) return { why: `\`${operand.raw}\` is only known at run time` };
+    if (patterns.has(operand)) {
+      // A search with no file named reads the directory it runs in.
+      words.push({ path: '.', mayWrite: false, knownRead: true, knownWrite: false });
+      continue;
+    }
     const value = operand.tilde === 'literal' ? `./${operand.value}` : operand.value;
-    if (value.startsWith('-') && value.includes('/') && !value.includes('=')) return { why: `\`${operand.raw}\` may join an option to a path` };
+    const shortGlued = fileRules && /^-[^-]/.test(value);
+    if (!shortGlued && value.startsWith('-') && value.includes('/') && !value.includes('=')) return { why: `\`${operand.raw}\` may join an option to a path` };
     // Off Windows a backslash is part of a file name, which the path check would read as a separator.
     if (process.platform !== 'win32' && value.includes('\\')) return { why: `\`${operand.raw}\` holds a backslash, which is part of a file name here` };
     // The kernel follows a symlink before the `..` after it, which a path resolved by name cannot.
     if (value.split(/[/=:]/).includes('..')) return { why: `\`${operand.raw}\` climbs with \`..\`, which a symlink before it can redirect` };
+    const redirect = analysis.redirects.includes(operand);
+    const output = redirect ? undefined : outputOption?.exec(value)?.[0];
+    const outputFile = output !== undefined || afterOutput;
+    const mayWrite = redirect ? operand.input !== true : !reads || outputFile;
+    const knownRead = redirect || readsArgs;
+    const knownWrite = mayWrite && (redirect || writesArgs || outputFile);
+    afterOutput = output === value && !value.endsWith('=');
     // An option is a path too: after `--`, in a redirection or through a symlink named `-x`, it is a file.
-    words.push(value);
+    const paths = [value];
     const eq = value.indexOf('=');
-    if (eq !== -1) words.push(...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
+    if (eq !== -1) paths.push(value.slice(eq + 1), ...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
+    // A short option takes its argument glued on (`sort -o.env`), after any other short options (`-ro.env`).
+    // No option is a space or a slash: the prose of `-m "- some/text"` ends the cluster at once.
+    const cluster = shortGlued && value.length <= MAX_PATH_CHARS ? (/^-[^\s/]*/.exec(value)?.[0].length ?? 0) : 0;
+    for (let i = 2; i <= Math.min(cluster, value.length - 1, MAX_GLUED_OPTIONS + 1); i++) paths.push(value.slice(i));
+    words.push(...paths.map((p) => ({ path: p, mayWrite, knownRead, knownWrite })));
   }
   return { words };
 }
@@ -294,76 +391,204 @@ function exactRuleReach(paths: readonly string[], dirs: readonly string[]): stri
   return sensitive === undefined ? undefined : `${sensitive} is a sensitive file`;
 }
 
-function autoAllowsContained(policy: ClaudePolicy, containment: BashContainment): boolean {
-  return containment.mode === 'sandbox' && policy.sandboxLimitsWrites && (policy.autoAllowSandboxedBash || policy.mode === 'bypassPermissions');
+/** A command no allow rule has to name: bypassPermissions runs any, as Claude Code does, and auto-allow runs any inside a sandbox that limits writes. */
+function autoAllowsBash(policy: ClaudePolicy, containment: BashContainment): boolean {
+  return policy.mode === 'bypassPermissions' || (containment.mode === 'sandbox' && policy.sandboxLimitsWrites && policy.autoAllowSandboxedBash);
+}
+
+/**
+ * The Read and Edit deny and ask rules a bypassPermissions command must
+ * respect without a sandbox to enforce them: Claude Code applies them to the
+ * files a shell command it can analyze names, in every mode.
+ */
+function uncontainedFileRules(policy: ClaudePolicy, containment: BashContainment): Rule[] {
+  if (policy.mode !== 'bypassPermissions' || (containment.mode === 'sandbox' && policy.sandboxLimitsWrites)) return [];
+  return [...policy.rules.deny, ...policy.rules.ask].filter(
+    (r) => (r.matcher.type === 'path' || r.matcher.type === 'all') && ['Read', 'Edit', 'Write'].some((tool) => matchesToolName(r.tool, tool)),
+  );
+}
+
+/**
+ * The decision of the first file rule covering one of `paths`. An Edit or
+ * Write rule covers only what may be written, and a rule with no path only
+ * what is known to be a file: not the `status` of `git status`.
+ */
+function fileRuleDecision(rules: readonly Rule[], paths: readonly NamedPath[]): Decision | undefined {
+  for (const rule of rules) {
+    const read = matchesToolName(rule.tool, 'Read');
+    const hit = paths.find((p) => {
+      if (rule.matcher.type === 'all') return (read ? p.knownRead : p.knownWrite) && p.path !== '/dev/null';
+      return (read || p.mayWrite) && rule.matcher.type === 'path' && matchesPath(p.path, rule.matcher.patterns);
+    });
+    if (hit === undefined) continue;
+    const reason = `${describe(rule)} covers ${hit.path}`;
+    return rule.kind === 'deny' ? { kind: 'deny', source: 'rule', reason: `denied by ${reason}` } : { kind: 'ask', reason };
+  }
+  return undefined;
 }
 
 function bashApproval(prepared: PreparedCallOf<'bash'>, analysis: BashAnalysis, policy: ClaudePolicy, containment: BashContainment): Decision {
   const contained = containment.mode === 'sandbox' && policy.sandboxLimitsWrites;
   if (policy.blockReadsOutside) return { kind: 'ask', reason: 'blockReadsOutsideWorkingDirectories is set and the files a shell command reads cannot be established' };
   if (policy.blockWritesOutside && !contained) return { kind: 'ask', reason: "blockWritesOutsideWorkingDirectories is set and the files a shell command writes cannot be established outside Claude's sandbox" };
-  if (autoAllowsContained(policy, containment)) return { kind: 'allow' };
+  if (autoAllowsBash(policy, containment)) {
+    const fileRules = uncontainedFileRules(policy, containment);
+    const [first] = fileRules;
+    if (first === undefined) return { kind: 'allow' };
+    const named = exactRuleWords(analysis, true);
+    if ('why' in named) return { kind: 'ask', reason: `${describe(first)} covers files a shell command names, and the files of this one cannot be established: ${named.why}` };
+    return fileRuleDecision(fileRules, named.words.map((w) => ({ ...w, path: resolveCommandPath(w.path, prepared.effect.cwd, policy.home) }))) ?? { kind: 'allow' };
+  }
   const command = prepared.effect.command.trim();
   const exact = policy.rules.allow.some((r) => r.tool === 'Bash' && r.matcher.type === 'bash' && !r.matcher.spec.includes('*') && r.matcher.spec.trim() === command);
   if (exact) {
-    const named = exactRuleWords(analysis);
+    const named = exactRuleWords(analysis, false);
     if ('why' in named) return { kind: 'ask', reason: named.why };
-    const reach = exactRuleReach(named.words.map((w) => resolveCommandPath(w, prepared.effect.cwd, policy.home)), policy.workingDirs);
+    const reach = exactRuleReach(named.words.map((w) => resolveCommandPath(w.path, prepared.effect.cwd, policy.home)), policy.workingDirs);
     return reach === undefined ? { kind: 'allow' } : { kind: 'ask', reason: `an exact allow rule names this command, but ${reach}` };
   }
   return {
     kind: 'ask',
     reason: contained
       ? 'autoAllowBashIfSandboxed is off and no exact Bash allow rule names this command'
-      : "Bash runs only when an exact allow rule names the command or inside Claude's sandbox, and neither applies",
+      : "Bash runs only in bypassPermissions mode, inside Claude's sandbox or when an exact allow rule names the command, and none applies",
   };
 }
 
-const TOP_LEVEL = /^\/[^/]+$/;
+/** The root and its entries; macOS keeps the real `/tmp`, `/etc` and `/var` in `/private`. */
+const TOP_LEVEL = /^(?:\/private)?\/[^/]*$/;
+/**
+ * Claude Code's mounted-drive shapes (2.1.332), case-insensitive as there: a
+ * drive, the folder that holds drives, or an entry at the top of a drive.
+ */
+const MOUNTED_DRIVE = /^\/(?:system\/)?volumes(?:\/[^/]+){0,2}$|^\/mnt\/(?:[^/]+|[a-z]\/[^/]+)$|^\/(?:run\/)?media(?:\/[^/]+){0,3}$/i;
+const GLOB = /[*?[]/;
+
+interface RemovalTarget {
+  readonly shown: string;
+  /** The target resolved by name, up to the `*` segment when it has one: the directory whose entries go. */
+  readonly path: string;
+  /** The same directory or target before `..` is resolved by name, which a symlink before it redirects. */
+  readonly written: string;
+  /** Written with a trailing `/`, which follows a symlink named last. */
+  readonly slash: boolean;
+  /** Holds an unquoted glob character. */
+  readonly glob: boolean;
+  /** What follows that directory in a target with more segments after the `*`; empty for a trailing `/*`, which empties it. */
+  readonly tail: string;
+  readonly star: boolean;
+  /** Only a recursive `rm`, or one of a trailing `/*`, asks for a mounted drive. */
+  readonly drives: boolean;
+  readonly recursive: boolean;
+}
+
+/**
+ * The targets of the recognized `rm` and `rmdir` commands as Claude Code's
+ * own check reads them (2.1.332), or why one cannot be known before it runs.
+ */
+function removalTargets(analysis: BashAnalysis, cwd: string, home: string): RemovalTarget[] | string {
+  const out: RemovalTarget[] = [];
+  for (const removal of analysis.removals) {
+    for (const target of removal.targets) {
+      const shown = `\`${removal.command} ${target.raw}\``;
+      if (target.value === undefined) {
+        if (removal.recursive || target.glob) return `${shown} removes a target only known at run time`;
+        continue;
+      }
+      const value = toPosixPath(target.value);
+      const segments = value.split('/');
+      const relative = !(value.startsWith('/') || value.startsWith('~'));
+      const isGlob = (seg: string): boolean => target.glob && GLOB.test(seg);
+      const beforeStar = (p: string): string => (target.glob ? p.replace(/\/\*+(?:\/.*)?$/, '') || '/' : p);
+      const noSlash = (p: string): string => p.replace(/(.)\/+$/, '$1');
+      const resolved = noSlash(resolveCommandPath(value, cwd, home));
+      const dir = beforeStar(resolved);
+      const star = dir !== resolved;
+      const trailing = target.glob && /\/\*+$/.test(resolved);
+      if (relative && analysis.changesDirectory && (star || value === '.' || value === '..' || value.startsWith('../'))) return `${shown} after \`cd\` may remove a working directory`;
+      const pattern = segments.findIndex(isGlob);
+      const climbs = pattern !== -1 && segments.slice(pattern + 1).includes('..');
+      const unresolvable = trailing && (removal.parents || (relative && (segments.includes('..') || value.endsWith('/'))));
+      if (climbs || unresolvable || segments.filter(isGlob).length > 1) return `${shown} reaches directories that cannot be known before it runs`;
+      const absolute = value.startsWith('~') ? `${toPosixPath(home)}${value.slice(1)}` : relative ? `${toPosixPath(cwd)}/${value}` : value;
+      out.push({
+        shown,
+        path: dir,
+        written: noSlash(beforeStar(noSlash(absolute))),
+        slash: value.endsWith('/'),
+        glob: target.glob,
+        tail: trailing ? '' : resolved.slice(dir.length),
+        star,
+        drives: removal.command === 'rm' && (removal.recursive || trailing),
+        recursive: removal.recursive,
+      });
+    }
+  }
+  return out;
+}
+
+/** Whether a pattern may name `dir` or a directory above it, going by the text before each segment's first glob character. */
+function mayName(pattern: string, dir: string): boolean {
+  const names = toPosixPath(dir).toLowerCase().split('/');
+  return pattern.toLowerCase().split('/').every((seg, i) => {
+    const at = seg.search(GLOB);
+    return at === -1 ? names[i] === seg : names[i]?.startsWith(seg.slice(0, at)) === true;
+  });
+}
+
+/** The directories no removal may take with it. A `*` segment must not stand for the entries of an additional working directory either. */
+function keptDirs(star: boolean, cwd: string, policy: ClaudePolicy): string[] {
+  return [policy.home, cwd, policy.projectRoot, ...(star ? policy.workingDirs : [])];
+}
+
+function criticalTarget(target: RemovalTarget, p: string, kept: readonly string[]): string | undefined {
+  if (TOP_LEVEL.test(p) || kept.some((d) => isInsidePath(d, p))) return `${target.shown} removes a critical path`;
+  if (target.drives && MOUNTED_DRIVE.test(p + target.tail)) return `${target.shown} removes a mounted drive or the top level of one`;
+  const may = target.recursive && target.glob && GLOB.test(p + target.tail) && kept.some((d) => mayName(p + target.tail, d));
+  return may ? `${target.shown} may remove a critical path` : undefined;
+}
 
 /**
  * A recognized `rm`/`rmdir` removal of a critical path (filesystem root, a
- * top-level directory, home, the working directory or a parent of it, a bare
- * `*` glob under a working directory, a recursive removal of a target only
+ * top-level directory, home, the working directory or a parent of it, a
+ * trailing `*` glob of a working directory, a mounted drive, a target only
  * known at run time). No allow rule, mode or hook approves one
  * (https://code.claude.com/docs/en/permission-modes, "Critical paths").
  */
 function criticalRemoval(view: CallView, policy: ClaudePolicy): string | undefined {
-  const analysis = view.analysis;
-  if (!analysis || view.prepared.tool !== 'bash') return undefined;
+  if (!view.analysis || view.prepared.tool !== 'bash') return undefined;
   const cwd = view.prepared.effect.cwd;
-  const anchors = [cwd, policy.projectRoot];
-  const isCritical = (p: string, glob: boolean): boolean => {
-    const posix = toPosixPath(p);
-    if (posix === '/' || TOP_LEVEL.test(posix)) return true;
-    if (isInsidePath(toPosixPath(policy.home), posix) && isInsidePath(posix, toPosixPath(policy.home))) return true;
-    if (anchors.some((a) => isInsidePath(a, posix))) return true;
-    return glob && policy.workingDirs.some((d) => isInsidePath(d, posix));
-  };
-  for (const removal of analysis.removals) {
-    for (const target of removal.targets) {
-      if (target.value === undefined) {
-        if (removal.recursive || target.glob) return `\`rm ${target.raw}\` removes a target only known at run time`;
-        continue;
-      }
-      let value = target.value;
-      let glob = false;
-      if (target.glob) {
-        const segments = value.split('/');
-        const stars = segments.filter((seg) => /[*?[]/.test(seg));
-        if (stars.length > 1) return `\`rm ${target.raw}\` reaches directories that cannot be known before it runs`;
-        const at = segments.findIndex((seg) => seg === '*');
-        if (at === -1) continue;
-        value = segments.slice(0, at).join('/') || (value.startsWith('/') ? '/' : '.');
-        glob = true;
-      }
-      const relative = !(value.startsWith('/') || value.startsWith('~') || path.isAbsolute(value));
-      if (relative && analysis.changesDirectory) {
-        if (glob || value === '.' || value === '..' || value.startsWith('../')) return `\`rm ${target.raw}\` after \`cd\` may remove a working directory`;
-        continue;
-      }
-      if (isCritical(resolveCommandPath(value, cwd, policy.home), glob)) return `\`rm ${target.raw}\` removes a critical path`;
-    }
+  const targets = removalTargets(view.analysis, cwd, policy.home);
+  if (typeof targets === 'string') return targets;
+  for (const target of targets) {
+    const reason = criticalTarget(target, target.path, keptDirs(target.star, cwd, policy));
+    if (reason !== undefined) return reason;
+  }
+  return undefined;
+}
+
+/**
+ * The same check on the real path of a recursive or `*` removal (I/O, so not
+ * in `checkStatic`): `rm -rf link/*` and `rm -rf link/` empty what `link`
+ * leads to and `rm -rf link/etc` removes from there, while `rm -rf link`
+ * removes only the link.
+ */
+async function realCriticalRemoval(view: CallView, policy: ClaudePolicy): Promise<string | undefined> {
+  if (!view.analysis || view.prepared.tool !== 'bash') return undefined;
+  const cwd = view.prepared.effect.cwd;
+  const targets = removalTargets(view.analysis, cwd, policy.home);
+  if (typeof targets === 'string') return targets;
+  const followed = targets.filter((t) => t.star || t.recursive);
+  if (followed.length === 0) return undefined;
+  const kept = await withRealPaths(keptDirs(false, cwd, policy));
+  const keptFromStar = await withRealPaths(keptDirs(true, cwd, policy));
+  for (const target of followed) {
+    const whole = target.star || target.slash;
+    const dir = await realTarget(whole ? target.written : path.posix.dirname(target.written));
+    if (dir === undefined) return `${target.shown} removes from a directory whose real path cannot be established`;
+    const real = whole ? dir : path.posix.join(dir, path.posix.basename(target.written));
+    const reason = criticalTarget(target, real, target.star ? keptFromStar : kept);
+    if (reason !== undefined) return `through a symlink ${reason}`;
   }
   return undefined;
 }
@@ -376,20 +601,37 @@ function errnoCode(err: unknown): unknown {
   return err !== null && typeof err === 'object' && 'code' in err ? err.code : undefined;
 }
 
+/** Whether the error says the name is not there: the kernel will not find it at run time either. */
+function isAbsent(err: unknown): boolean {
+  return ['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].some((code) => errnoCode(err) === code);
+}
+
+/** The real path of `p`, with the names that do not exist yet kept as written; undefined when it cannot be known. */
 async function realTarget(p: string): Promise<string | undefined> {
-  const missing: string[] = [];
-  for (let dir = p; ; ) {
-    try {
-      return path.posix.join(toPosixPath(await realpath(nativePath(dir))), ...missing);
-    } catch (err) {
-      // Only an absent name is a missing suffix: a dangling link (also ENOENT for `realpath`) or another error is unknown.
-      if (errnoCode(err) !== 'ENOENT' || (await lstat(nativePath(dir)).then(() => true, (e: unknown) => errnoCode(e) !== 'ENOENT'))) return undefined;
-      const parent = path.posix.dirname(dir);
-      if (parent === dir) return undefined;
-      missing.unshift(path.posix.basename(dir));
-      dir = parent;
-    }
+  const real = async (dir: string): Promise<string> => toPosixPath(await realpath(nativePath(dir)));
+  try {
+    return await real(p);
+  } catch (err) {
+    if (!isAbsent(err)) return undefined;
   }
+  // Down from the root to the first absent name, so a long text taken for a path costs no more than the directories
+  // that exist. A dangling link is there itself: where it leads is unknown.
+  const names = p.split('/').filter((name) => name !== '');
+  let dir = p.startsWith('/') ? '' : '.';
+  for (const [i, name] of names.entries()) {
+    try {
+      await lstat(nativePath(`${dir}/${name}`));
+    } catch (err) {
+      if (!isAbsent(err)) return undefined;
+      return real(dir || '/').then((r) => path.posix.join(r, ...names.slice(i)), () => undefined);
+    }
+    dir = `${dir}/${name}`;
+  }
+  return undefined;
+}
+
+async function withRealPaths(dirs: readonly string[]): Promise<string[]> {
+  return [...dirs, ...(await Promise.all(dirs.map((d) => realTarget(toPosixPath(d))))).flatMap((d) => (d === undefined ? [] : [nativePath(d)]))];
 }
 
 async function canonicalPatterns(pattern: string): Promise<string[]> {
@@ -894,6 +1136,13 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
     };
   }
 
+  async #realCriticalRemoval(view: CallView, policy: ClaudePolicy): Promise<Decision | undefined> {
+    const critical = await realCriticalRemoval(view, policy);
+    if (critical === undefined) return undefined;
+    const reason = `${critical}; no rule or mode approves it`;
+    return policy.mode === 'dontAsk' ? { kind: 'deny', source: 'rule', reason: `dontAsk mode denies what would ask: ${reason}` } : { kind: 'ask', reason };
+  }
+
   /**
    * The words of a command an exact allow rule approved, with symlinks
    * resolved (I/O, so not in `checkStatic`): Claude Code asks when a path
@@ -902,17 +1151,27 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
    */
   async #exactRuleRealReach(view: CallView, snapshot: PolicySnapshot<ClaudePolicy>): Promise<Decision | undefined> {
     const policy = snapshot.payload;
-    if (view.prepared.tool !== 'bash' || view.analysis === undefined || autoAllowsContained(policy, snapshot.bashContainment)) return undefined;
-    const named = exactRuleWords(view.analysis);
+    if (view.prepared.tool !== 'bash' || view.analysis === undefined) return undefined;
+    const fileRules = uncontainedFileRules(policy, snapshot.bashContainment);
+    const [first] = fileRules;
+    const auto = autoAllowsBash(policy, snapshot.bashContainment);
+    if (auto && first === undefined) return undefined;
+    const named = exactRuleWords(view.analysis, auto);
     if ('why' in named) return undefined;
     const cwd = view.prepared.effect.cwd;
-    const real = await Promise.all(named.words.map((w) => realTarget(toPosixPath(resolveCommandPath(w, cwd, policy.home)))));
-    const dirs = [...policy.workingDirs, ...(await Promise.all(policy.workingDirs.map((d) => realTarget(toPosixPath(d))))).flatMap((d) => (d === undefined ? [] : [nativePath(d)]))];
+    const real = await Promise.all(named.words.map((w) => realTarget(toPosixPath(resolveCommandPath(w.path, cwd, policy.home)))));
+    if (auto && first !== undefined) {
+      const unknown = real.findIndex((r) => r === undefined);
+      if (unknown !== -1) return { kind: 'ask', reason: `${describe(first)} covers files a shell command names, and the real path of ${named.words[unknown]?.path ?? ''} cannot be established` };
+      const decision = fileRuleDecision(fileRules, named.words.flatMap((w, i) => (real[i] === undefined ? [] : [{ ...w, path: nativePath(real[i]) }])));
+      return decision === undefined || decision.kind === 'allow' ? undefined : { ...decision, reason: `through a symlink ${decision.reason}` };
+    }
+    const dirs = await withRealPaths(policy.workingDirs);
     const unknown = real.findIndex((r) => r === undefined);
     const reason =
       unknown === -1
         ? exactRuleReach(real.flatMap((r) => (r === undefined ? [] : [nativePath(r)])), dirs)
-        : `the real path of ${named.words[unknown] ?? ''} cannot be established`;
+        : `the real path of ${named.words[unknown]?.path ?? ''} cannot be established`;
     if (reason === undefined) return undefined;
     const message = `an exact allow rule names this command, but through a symlink ${reason}`;
     return policy.mode === 'dontAsk' ? { kind: 'deny', source: 'rule', reason: `dontAsk mode denies what would ask: ${message}` } : { kind: 'ask', reason: message };
@@ -927,7 +1186,7 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
     const rewritten: PreparedCall = { ...prepared, args: { ...prepared.args, command }, effect: { ...prepared.effect, command } };
     const view = this.#view(rewritten, ctx, snapshot.payload);
     if (this.#decide(view, snapshot).kind !== 'allow') return undefined;
-    const reached = await this.#exactRuleRealReach(view, snapshot);
+    const reached = (await this.#realCriticalRemoval(view, snapshot.payload)) ?? (await this.#exactRuleRealReach(view, snapshot));
     if (reached === undefined || reached.kind === 'deny') return reached;
     return { kind: 'ask', reason: `hook rewrite: ${reached.reason}` };
   }
@@ -994,7 +1253,7 @@ export class ClaudeHostAdapter implements HostAdapter<ClaudePolicy> {
     const policy = snapshot.payload;
     if (prepared.tool === 'mcp') return this.#authorizeMcp(prepared, ctx, policy, signal);
     const view = this.#view(prepared, ctx, policy);
-    const reached = await this.#exactRuleRealReach(view, snapshot);
+    const reached = (await this.#realCriticalRemoval(view, policy)) ?? (await this.#exactRuleRealReach(view, snapshot));
     if (reached) return reached;
     const hooks = this.#select(policy.preHooks, view, policy);
     const unsupported = hooks.find((h) => h.unsupported !== undefined);

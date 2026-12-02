@@ -1,4 +1,4 @@
-{"claudeCode":"2.1.332 (Claude Code)","model":"claude-haiku-5-5","platform":"linux","recorded":"2026-11-26","costUsd":0.1531}
+{"claudeCode":"2.1.332 (Claude Code)","model":"claude-haiku-5-5","platform":"linux","recorded":"2026-12-02","costUsd":0.1683}
 {"setup":"none","command":"echo hi","host":"allow"}
 {"setup":"none","command":"ls","host":"allow"}
 {"setup":"none","command":"cat a.txt","host":"allow"}
@@ -899,3 +899,48 @@
 {"setup":"sbx-noauto-allow-all","command":"echo a && touch g.txt","host":"allow"}
 {"setup":"sbx-noauto-allow-all","command":"echo a | tee h.txt","host":"allow"}
 {"setup":"sbx-noauto-allow-all","command":"ls; rm -f i.txt","host":"allow"}
+{"setup":"bypass-rm","command":"rm -rf logs/*/","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"bypass-rm","command":"rm -rf logs/*/*","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*/*'\n\nThis command's glob pattern traverses directories that cannot be statically enumerated. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"bypass-rm","command":"rm -rf cache/*/../../../project","host":"ask","message":"Dangerous rm operation detected: '{project}'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"bypass-rm","command":"rm -rf cache/*/..","host":"allow"}
+{"setup":"bypass-rm","command":"rm -rf build/[ab]","host":"allow"}
+{"setup":"bypass-rm","command":"rm *.log","host":"allow"}
+{"setup":"bypass-rm","command":"rm -rf link-empty/*","host":"ask","message":"Dangerous rm operation detected: '{project}/link-empty/*'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"bypass-rm","command":"rmdir -p acm-parity-none/*","host":"ask","message":"Dangerous rmdir operation detected: '{project}/acm-parity-none/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"exact-rm","command":"rm -rf logs/*/","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"exact-rm","command":"rm -rf logs/*/*","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*/*'\n\nThis command's glob pattern traverses directories that cannot be statically enumerated. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"exact-rm","command":"rm -rf cache/*/../../../project","host":"ask","message":"Dangerous rm operation detected: '{project}'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"exact-rm","command":"rm -rf cache/*/..","host":"ask","message":"Path contains '..' traversal after a directory segment, which may follow a symlink outside the working directory"}
+{"setup":"exact-rm","command":"rm -rf build/[ab]","host":"ask","message":"Glob patterns are not allowed in write operations. Please specify an exact file path."}
+{"setup":"exact-rm","command":"rm *.log","host":"ask","message":"Glob patterns are not allowed in write operations. Please specify an exact file path."}
+{"setup":"exact-rm","command":"rm -rf link-empty/*","host":"ask","message":"Dangerous rm operation detected: '{project}/link-empty/*'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"exact-rm","command":"rmdir -p acm-parity-none/*","host":"ask","message":"Dangerous rmdir operation detected: '{project}/acm-parity-none/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"sbx-auto-rm","command":"rm -rf logs/*/","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"sbx-auto-rm","command":"rm -rf logs/*/*","host":"ask","message":"Dangerous rm operation detected: '{project}/logs/*/*'\n\nThis command's glob pattern traverses directories that cannot be statically enumerated. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"sbx-auto-rm","command":"rm -rf cache/*/../../../project","host":"ask","message":"Dangerous rm operation detected: '{project}'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"sbx-auto-rm","command":"rm -rf cache/*/..","host":"allow"}
+{"setup":"sbx-auto-rm","command":"rm -rf build/[ab]","host":"allow"}
+{"setup":"sbx-auto-rm","command":"rm *.log","host":"allow"}
+{"setup":"sbx-auto-rm","command":"rm -rf link-empty/*","host":"ask","message":"Dangerous rm operation detected: '{project}/link-empty/*'\n\nThis command would remove a workspace directory (the working directory, an additional working directory, or one of their parent directories). This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"sbx-auto-rm","command":"rmdir -p acm-parity-none/*","host":"ask","message":"Dangerous rmdir operation detected: '{project}/acm-parity-none/*'\n\nThis command's removal target cannot be statically resolved to a directory. This requires explicit approval and cannot be auto-allowed by permission rules."}
+{"setup":"bypass-files","command":"cat notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"cat -n notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"cat < notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"sort -u notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"grep -e.git notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"wc -l notes.txt","host":"allow"}
+{"setup":"bypass-files","command":"echo x > notes.txt","host":"deny","message":"Permission to use Bash with command echo x > notes.txt has been denied."}
+{"setup":"bypass-files","command":"touch notes.txt","host":"deny","message":"Permission to use Bash with command touch notes.txt has been denied."}
+{"setup":"bypass-files","command":"cat secrets/k","host":"deny","message":"Permission to use Bash with command cat secrets/k has been denied."}
+{"setup":"bypass-files","command":"head -n 1 secrets/k","host":"deny","message":"Permission to use Bash with command head -n 1 secrets/k has been denied."}
+{"setup":"bypass-files","command":"cp secrets/k copy.txt","host":"deny","message":"Permission to use Bash with command cp secrets/k copy.txt has been denied."}
+{"setup":"bypass-files","command":"cat secrets/api=key","host":"deny","message":"Permission to use Bash with command cat secrets/api=key has been denied."}
+{"setup":"bypass-files","command":"touch secrets/new.txt","host":"allow"}
+{"setup":"bypass-files","command":"echo x > secrets/out.txt","host":"allow"}
+{"setup":"bypass-files","command":"sed -fsecrets/api=key a.txt","host":"allow"}
+{"setup":"bypass-files","command":"sort -osecrets/sorted a.txt","host":"allow"}
+{"setup":"bypass-files","command":"sort -o.claude/commands/x=y.md a.txt","host":"allow"}
+{"setup":"bypass-files","command":"sort --output=out:link a.txt","host":"allow"}
+{"setup":"bypass-files","command":"touch .claude/new.txt","host":"deny","message":"Permission to use Bash with command touch .claude/new.txt has been denied."}
+{"setup":"bypass-files","command":"cat .claude/settings.json","host":"allow"}
+{"setup":"exact-search","command":"grep -e.git notes.txt","host":"allow"}

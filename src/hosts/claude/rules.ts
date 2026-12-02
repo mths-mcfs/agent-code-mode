@@ -244,10 +244,8 @@ export function matchesPath(absPath: string, patterns: readonly PathPattern[], c
       if (pattern === '**') return true;
       continue;
     }
-    const segments = rel.split('/');
-    for (let n = segments.length; n >= 1; n--) {
-      const candidate = segments.slice(0, n).join('/');
-      if (matchesPathPattern(candidate, pattern, caseInsensitive)) return true;
+    for (let end = rel.length; end > 0; end = rel.lastIndexOf('/', end - 1)) {
+      if (matchesPathPattern(rel.slice(0, end), pattern, caseInsensitive)) return true;
     }
   }
   return false;

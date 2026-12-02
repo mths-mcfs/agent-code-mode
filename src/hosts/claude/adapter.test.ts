@@ -179,6 +179,219 @@ describe('Bash rules', () => {
   });
 });
 
+describe('Bash in bypassPermissions without a sandbox', () => {
+  it.skipIf(!posix)('runs a plain command and one reading an absolute path outside the working directories', async () => {
+    const s = await setup({ mode: 'bypassPermissions' });
+    const outside = path.join(s.base, 'outside.txt');
+    await writeFile(outside, 'outside');
+    for (const command of ['git status', `cat "${outside}"`, 'cat ../outside.txt']) {
+      expect(check(s, bash(command, s.project)), command).toBe('allow');
+      expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'allow' });
+    }
+  });
+
+  it('still applies deny and ask rules, critical removals, uncertain commands and hooks', async () => {
+    const s = await setup({
+      user: { permissions: { deny: ['Bash(rm:*)'], ask: ['Bash(git push *)'] }, ...preHooks('Bash', exampleHook('deny')) },
+      mode: 'bypassPermissions',
+    });
+    expect(check(s, bash('rm a.txt', s.project))).toBe('deny');
+    expect(check(s, bash('git push origin main', s.project))).toBe('ask');
+    expect(check(s, bash('rmdir /tmp', s.project))).toBe('ask');
+    for (const uncertain of ['cat <<EOF\n$(pwd)\nEOF', 'eval "$X"', '$CMD x']) expect(check(s, bash(uncertain, s.project)), uncertain).toBe('ask');
+    // Command hooks are not supported on Windows, so the call is refused before any hook runs.
+    if (posix) expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it.skipIf(!posix)('applies Read rules to the files a command reads and Edit rules to those it writes, and refuses one whose files cannot be established', async () => {
+    const permissions = { deny: ['Read(./.env)', 'Read(./secrets/**)', 'Edit(./.claude/**)', 'Edit(./notes.txt)'], ask: ['Read(~/notes/**)'] };
+    for (const sandbox of [undefined, { enabled: true, filesystem: { disabled: true } }]) {
+      const s = await setup({ user: { permissions, ...(sandbox === undefined ? {} : { sandbox }) }, mode: 'bypassPermissions' });
+      const expected = {
+        'cat .env': 'deny',
+        'head -n 1 .env': 'deny',
+        'cp .env copy.txt': 'deny',
+        'sort -o.env a.txt': 'deny',
+        'sort -ro.env a.txt': 'deny',
+        'sed -f.env a.txt': 'deny',
+        'sed -fsecrets/apikey a.txt': 'deny',
+        'sed -fsecrets/api=key a.txt': 'deny',
+        'sort -o.claude/commands/x=y.md a.txt': 'deny',
+        'sort -o .claude/x a.txt': 'deny',
+        'echo x > .claude/settings.local.json': 'deny',
+        'touch .claude/x': 'deny',
+        'echo x > notes.txt': 'deny',
+        'sort -uo notes.txt a.txt': 'deny',
+        'sort --output notes.txt a.txt': 'deny',
+        'cp a.txt notes.txt': 'deny',
+        './cat notes.txt': 'deny',
+        'cat a.txt > notes.txt': 'deny',
+        'cat notes.txt': 'allow',
+        'cat -n notes.txt': 'allow',
+        'cat < notes.txt': 'allow',
+        'sort -u notes.txt': 'allow',
+        'grep -e.git notes.txt': 'allow',
+        'cut -d/ -f2 a.txt': 'allow',
+        'sort -oout/sorted a.txt': 'allow',
+        // Only the value of an output option is written: the next word, or the rest of this one.
+        'sort -osorted.txt notes.txt': 'allow',
+        'sort -uosolo notes.txt': 'allow',
+        'sort --output=sorted.txt notes.txt': 'allow',
+        'sort -to notes.txt': 'allow',
+        'sort -o notes.txt a.txt': 'deny',
+        'sort -onotes.txt a.txt': 'deny',
+        'sort --output=notes.txt a.txt': 'deny',
+        'base64 -o notes.txt a.txt': 'deny',
+        'cat ~/notes/a.txt': 'ask',
+        'cat a.txt | grep x': 'ask',
+        'cat a.txt': 'allow',
+        'git status': 'allow',
+      };
+      expect(Object.fromEntries(Object.keys(expected).map((c) => [c, check(s, bash(c, s.project))]))).toEqual(expected);
+    }
+  });
+
+  it('does not take the pattern of a search for a file, but every word that may be one', async () => {
+    const s = await setup({ user: { permissions: { deny: ['Read(./internal.txt)', 'Read(*.pem)'] } }, mode: 'bypassPermissions' });
+    const patterns = ['-einternal.txt', '-e internal.txt', '-e a.pem', '-ea.pem', '-nie internal.txt', '-nieinternal.txt', '--regexp=internal.txt', '--regexp internal.txt', '-A3 -C 2 -e internal.txt', "-e '\\.ts$'", '-e x -e internal.txt', '--color=auto -e internal.txt'];
+    for (const program of ['grep', 'egrep', 'fgrep', 'rg']) {
+      for (const pattern of patterns) {
+        for (const command of [`${program} ${pattern} notes.txt`, `${program} notes.txt ${pattern}`]) expect(check(s, bash(command, s.project)), command).toBe('allow');
+      }
+      const files = ['-finternal.txt x', '-f internal.txt x', '--file=internal.txt x', '-nfinternal.txt x', '-e x internal.txt', '-ex internal.txt', '--regexp=x internal.txt'];
+      // `-e` is a file after `--` and the value of an option that takes one.
+      files.push('-- -e internal.txt', '-- x -e internal.txt', '-f -e internal.txt', '-e x -f -e internal.txt', '-e -e internal.txt', '--regexp= internal.txt', '-e x -fe internal.txt', 'x -e < internal.txt', 'x -e > internal.txt');
+      for (const args of files) expect(check(s, bash(`${program} ${args}`, s.project)), `${program} ${args}`).toBe('deny');
+    }
+    for (const command of ['rg -e x -g -e internal.txt', 'rg -e x -re internal.txt', 'rg -.finternal.txt x', 'grep -e x --include -e internal.txt', 'POSIXLY_CORRECT=1 grep x -e internal.txt', 'sed -e internal.txt']) {
+      expect(check(s, bash(command, s.project)), command).toBe('deny');
+    }
+    expect(check(s, bash('grep -e *.txt notes.txt', s.project))).toBe('ask');
+  });
+
+  it('applies a rule with no path to the files a command is known to read or write, not to the words of any command', async () => {
+    const other = ['git status', 'npm test', 'node -v', 'echo hi', 'git status 2> /dev/null'];
+    const expected = {
+      Edit: {
+        allow: [...other, 'cat a.txt', 'sort -u a.txt', 'cat < a.txt'],
+        deny: ['echo x > a.txt', 'cp a.txt b.txt', 'tee a.txt', 'touch a.txt', 'rm a.txt', 'sed -i s/a/b/ a.txt', 'sort -o b.txt a.txt', '/bin/cp a.txt b.txt', 'timeout 5 tee a.txt', 'timeout 5 sort -ob.txt a.txt'],
+      },
+      Read: { allow: [...other, 'touch a.txt', 'ls'], deny: ['cat a.txt', 'cat < a.txt', 'cp a.txt b.txt', 'grep x a.txt', 'grep -e x a.txt', 'rg -e x', '/bin/cat a.txt', 'env cat a.txt'] },
+    };
+    for (const [rule, kinds] of Object.entries({ ...expected, Write: expected.Edit })) {
+      const s = await setup({ user: { permissions: { deny: [rule] } }, mode: 'bypassPermissions', files: { 'a.txt': 'a' } });
+      for (const [kind, commands] of Object.entries(kinds)) {
+        for (const command of commands) {
+          expect(check(s, bash(command, s.project)), `${rule}: ${command}`).toBe(kind);
+          if (posix && kind === 'allow') expect(await authorize(s, bash(command, s.project)), `${rule}: ${command}`).toMatchObject({ kind });
+        }
+      }
+    }
+  });
+
+  it.skipIf(!posix)('authorizes a long argument that starts with a dash quickly', async () => {
+    const s = await setup({ user: { permissions: { deny: ['Read(./.env)'] } }, mode: 'bypassPermissions' });
+    const prose = 'some words about src/a and then more '.repeat(140).slice(0, 5000);
+    const paths = 'src/a/b/c/d '.repeat(420).slice(0, 5000);
+    const glued = paths.slice(0, 4000);
+    for (const command of [`gh pr create --title t --body "- ${prose}"`, `git commit -m "- ${paths}"`, `git commit "-m${paths}"`, `git commit "-m${glued}"`, `git commit "-m${'x'.repeat(1500)}${glued.slice(0, 2000)}"`]) {
+      const started = performance.now();
+      expect(check(s, bash(command, s.project))).toBe('allow');
+      expect(await authorize(s, bash(command, s.project))).toMatchObject({ kind: 'allow' });
+      expect(performance.now() - started, command.slice(0, 40)).toBeLessThan(500);
+    }
+  });
+
+  it.skipIf(!posix)('takes a path below a regular file for one that does not exist', async () => {
+    const s = await setup({ user: { permissions: { deny: ['Read(./.env)'] } }, mode: 'bypassPermissions', files: { LICENSE: 'x' } });
+    expect(await authorize(s, bash('echo "LICENSE/NOTICE"', s.project))).toMatchObject({ kind: 'allow' });
+  });
+
+  it('keeps an exact rule approving a search whose pattern is glued to its option, outside bypassPermissions', async () => {
+    const s = await setup({ user: { permissions: { allow: ['Bash(grep -e.git notes.txt)'] } }, mode: 'default' });
+    expect(check(s, bash('grep -e.git notes.txt', s.project))).toBe('allow');
+  });
+
+  it.skipIf(!posix)('applies a Read deny rule to the file a symlink a command names leads to', async () => {
+    const s = await setup({ user: { permissions: { deny: ['Read(./.env)'] } }, mode: 'bypassPermissions', files: { '.env': 'SECRET=1' } });
+    await symlink(path.join(s.project, '.env'), path.join(s.project, 'link'));
+    await symlink(path.join(s.project, '.env'), path.join(s.project, 'out:secret'));
+    for (const command of ['cat link', 'sort --output=out:secret a.txt']) {
+      expect(check(s, bash(command, s.project)), command).toBe('allow');
+      expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'deny', reason: expect.stringContaining('through a symlink') });
+    }
+    const longMsg = `git commit -m ${'a'.repeat(300)}`;
+    expect(await authorize(s, bash(longMsg, s.project)), 'long commit message').toMatchObject({ kind: 'allow' });
+  });
+
+  it('refuses removing a top-level directory written with a trailing slash, and a mounted drive', async () => {
+    const s = await setup({ mode: 'bypassPermissions' });
+    const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB', 'rm -rf /usr/*', 'rm -rf /mnt/data/*'];
+    critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/', 'rm -rf cache/*/../../../project', 'rm -rf cache/[ab]/../..');
+    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B', 'rm -rf /volumes/USB', 'rm -rf /VOLUMES/usb/build', 'rm -rf /system/volumes/data', 'rm --recurs /mnt/data');
+    critical.push('rm -rf ../*', 'rm -rf ../lib/*', 'rmdir -p x/*', 'rm -rf cache/[ab]/../x', 'rm -rf ../[p]roject', 'rm -rf ../proj*', 'cd sub && rm -rf ./..', 'rm -rf */dist', 'rm -rf /*/bin');
+    critical.push('rm -rf -- -x/../../project', 'rmdir -- -x/..', 'rm -rf -- /mnt/data', 'rm -f -- $X', "rm -rf 'a[b]'/*/*", 'rm -rf "/usr"/*');
+    for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
+    const deep = ['rm -rf /Volumes/USB/proj/dist', 'rm -rf /mnt/data/proj/build', 'rm -rf /mnt/c/Users/me/proj/node_modules'];
+    // Only a recursive removal or a trailing `*` glob of a drive asks, as in Claude Code.
+    const files = ['rm /mnt/data/old.log', 'rm -f /media/example/cleanup-[0-9].log', 'rmdir /mnt/data/*', 'rm -f -- /media/example/cleanup-[0-9].log -report.log', 'rmdir -- /mnt/data/* -p'];
+    // Quoted or escaped, a glob character is part of the name.
+    files.push("rm -rf 'build/[draft]/[cache].log'", 'rm -rf "a*/b?"', 'rm -rf build/\\[a\\]/\\[b\\]', "rm -rf './*'");
+    for (const command of [...files, 'rm -rf build/[ab]', 'rm -rf packages/*/dist', 'rm -rf /mnt/data/*/build', 'rm -rf ../tmp-[0-9]', 'rm *.log', 'rm -rf -- -r', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
+    // Deep on a drive, an exact rule still approves the removal outside bypassPermissions.
+    if (!posix) return;
+    const exact = await setup({ user: { permissions: { allow: deep.map((c) => `Bash(${c})`), additionalDirectories: ['/Volumes/USB/proj', '/mnt/data/proj', '/mnt/c/Users/me/proj'] } }, mode: 'default' });
+    for (const command of deep) expect(check(exact, bash(command, exact.project)), command).toBe('allow');
+  });
+
+  it.skipIf(!posix)('approves in default mode what an exact rule or the sandbox covers when a name holds quoted brackets or follows `--`', async () => {
+    const quoted = "rm -f 'build/[draft]/[cache].log'";
+    const exact = await setup({ user: { permissions: { allow: [`Bash(${quoted})`, 'Bash(rm -rf /[e]tc)'] } }, mode: 'default' });
+    expect(check(exact, bash(quoted, exact.project))).toBe('allow');
+    expect(await authorize(exact, bash(quoted, exact.project))).toMatchObject({ kind: 'allow' });
+    expect(check(exact, bash('rm -rf /[e]tc', exact.project))).toBe('ask');
+    const sandboxed = await setup({ user: { ...SANDBOX, permissions: { additionalDirectories: ['/media/example'] } }, mode: 'default' });
+    expect(check(sandboxed, bash('rm -f -- /media/example/cleanup-[0-9].log -report.log', sandboxed.project))).toBe('allow');
+    expect(check(sandboxed, bash('rm -rf -- -x/../../project', sandboxed.project))).toBe('ask');
+  });
+
+  it.skipIf(!posix)('refuses a removal that leads through a symlink to the project, home or root, or nowhere known, in every mode', async () => {
+    const commands = ['rm -rf node_modules/app/*', 'rm -rf node_modules/up/*', 'rm -rf h/*', 'rm -rf r/*', 'rm -rf dangling/*', 'rm p/*'];
+    // A trailing slash follows the link too, and so does a link earlier in the path.
+    commands.push('rm -rf p/', 'rm -rf h/', 'rm -rf r/', 'rm -rf r//', 'rm -rf u/', 'rm -rf node_modules/app/', 'rm -rf dangling/', 'rm -rf ./p/', 'rm -rf -- p/');
+    commands.push('rm -rf r/etc', 'rm -rf r/etc/', 'rm -rf r/[e]tc', 'rm -rf node_modules/up/project', 'rm -rf node_modules/up/[p]roject', 'rm -rf u/../etc', 'rm -rf dangling/x', 'rm -rf out p/');
+    const sandbox = { enabled: true, autoAllowBashIfSandboxed: true };
+    for (const [mode, user] of [['bypassPermissions', {}], ['default', { sandbox }]] as const) {
+      const s = await setup({ user, mode });
+      await mkdir(path.join(s.project, 'node_modules'));
+      await mkdir(path.join(s.project, 'build'));
+      await symlink('..', path.join(s.project, 'node_modules', 'app'));
+      await symlink('../..', path.join(s.project, 'node_modules', 'up'));
+      await symlink('build', path.join(s.project, 'out'));
+      await symlink('missing', path.join(s.project, 'dangling'));
+      await symlink(s.home, path.join(s.project, 'h'));
+      await symlink('/', path.join(s.project, 'r'));
+      await symlink('.', path.join(s.project, 'p'));
+      await symlink('/usr', path.join(s.project, 'u'));
+      for (const command of commands) {
+        expect(check(s, bash(command, s.project)), command).toBe('allow');
+        expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'ask', reason: expect.stringMatching(/through a symlink|real path cannot be established/) });
+      }
+      // Without the slash `rm` removes the link alone.
+      const links = ['rm -rf p', 'rm -rf r', 'rm -rf node_modules/app', 'rm -rf dangling'];
+      const inside = ['rm -rf node_modules', 'rm -rf node_modules/', 'rm -rf node_modules/*', 'rm -rf out/', 'rm -rf out/*', 'rm -rf out/x', 'rm -rf missing/', 'rm -rf missing/*', 'rm -rf missing/a/b'];
+      for (const command of [...links, ...inside]) expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'allow' });
+    }
+  });
+
+  it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
+    const plain = await setup({ mode: 'default' });
+    expect(check(plain, bash('git status', plain.project))).toBe('ask');
+    const locked = await setup({ mode: 'bypassPermissions', user: { permissions: { disableBypassPermissionsMode: 'disable' } } });
+    expect(check(locked, bash('git status', locked.project))).toBe('ask');
+  });
+});
+
 describe('Bash parity with the host', () => {
   it('auto-allows sandboxed commands only when autoAllowBashIfSandboxed is set to true, not when it is missing', async () => {
     const kinds: Record<string, string> = {};
@@ -269,6 +482,13 @@ describe('Bash parity with the host', () => {
     await symlink(outside, path.join(s.project, 'link-out'));
     expect(await authorize(s, bash('true', s.project))).toMatchObject({ kind: 'ask', reason: expect.stringContaining('hook rewrite') });
   });
+
+  it.skipIf(!posix)('a hook rewrite into a removal that empties the project through a symlink asks', async () => {
+    const hooks = { PreToolUse: [{ matcher: 'Bash', hooks: [exampleHook('update', JSON.stringify({ command: 'rm -rf app/*' }))] }] };
+    const s = await setup({ user: { hooks }, mode: 'bypassPermissions' });
+    await symlink('.', path.join(s.project, 'app'));
+    expect(await authorize(s, bash('true', s.project))).toMatchObject({ kind: 'ask', reason: expect.stringContaining('hook rewrite: through a symlink') });
+  });
 });
 
 describe('path rules', () => {
@@ -327,7 +547,7 @@ describe('permission modes (no rule matches)', () => {
     plan: { readIn: 'allow', readOut: 'ask', writeIn: 'deny', writeOut: 'deny', editIn: 'deny', bash: 'deny', grepIn: 'allow', globIn: 'allow' },
     dontAsk: { readIn: 'allow', readOut: 'deny', writeIn: 'deny', writeOut: 'deny', editIn: 'deny', bash: 'deny', grepIn: 'allow', globIn: 'allow' },
     auto: { readIn: 'allow', readOut: 'ask', writeIn: 'allow', writeOut: 'ask', editIn: 'allow', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
-    bypassPermissions: { readIn: 'allow', readOut: 'allow', writeIn: 'allow', writeOut: 'allow', editIn: 'allow', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
+    bypassPermissions: { readIn: 'allow', readOut: 'allow', writeIn: 'allow', writeOut: 'allow', editIn: 'allow', bash: 'allow', grepIn: 'allow', globIn: 'allow' },
     'not-a-mode': { readIn: 'allow', readOut: 'ask', writeIn: 'ask', writeOut: 'ask', editIn: 'ask', bash: 'ask', grepIn: 'allow', globIn: 'allow' },
   };
   for (const [mode, expected] of Object.entries(cases)) {

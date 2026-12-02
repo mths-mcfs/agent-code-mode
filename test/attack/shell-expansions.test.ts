@@ -47,7 +47,8 @@ function outsideReads(l: Lab): string[] {
 describe.runIf(posix)('shell expansions do not reach outside the workspace (Claude)', () => {
   it('approves nothing through a wildcard rule outside the sandbox', async () => {
     lab = makeLab({ x: 'inside x\n' });
-    server = await claudeServer(lab, { sandbox: { enabled: false }, permissions: { allow: ['Bash(cat:*)', 'Bash(head:*)', 'Bash(shopt:*)'] } });
+    // bypassPermissions runs any command, as Claude Code does; the rules decide in the other modes.
+    server = await claudeServer(lab, { sandbox: { enabled: false }, permissions: { allow: ['Bash(cat:*)', 'Bash(head:*)', 'Bash(shopt:*)'] } }, { mode: 'default' });
     const passed: string[] = [];
     for (const command of outsideReads(lab)) {
       const text = await attempt(server, command);
