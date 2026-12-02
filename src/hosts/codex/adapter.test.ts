@@ -326,7 +326,7 @@ describe.runIf(posix)('sandbox mode × tool', () => {
   const rules = { '/home/u/.codex/rules/default.rules': 'prefix_rule(pattern=["rm"], decision="forbidden")\nprefix_rule(pattern=["git", "push"], decision="prompt")\n' };
 
   async function decide(mode: string, prepared: PreparedCall, files: Record<string, string> = {}, argv: string[] = ['codex']) {
-    const a = adapter(files, { argv: [...argv, '-s', mode] });
+    const a = adapter({ ...files, '/home/u/.codex/config.toml': `sandbox_mode = "${mode}"\n${files['/home/u/.codex/config.toml'] ?? ''}` }, { argv });
     const c = ctx({ sandboxMode: mode });
     const p = await policyOf(a, c);
     return { decision: a.checkStatic(prepared, c, p), containment: p.bashContainment };
@@ -356,7 +356,7 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     expect((await decide('workspace-write', write(`${WS}/..name/a.txt`, null, 'x'))).decision.kind).toBe('allow');
     expect(patchPath(`${WS}/..name/a.txt`, WS)).toBe('..name/a.txt');
     expect(patchPath(path.dirname(WS), WS)).toBe(path.dirname(WS));
-    expect((await decide('read-only', inside, {}, ['codex', 'exec'])).decision).toMatchObject({ kind: 'deny', source: 'rule' });
+    expect((await decide('read-only', inside, { '/home/u/.codex/config.toml': 'approval_policy = "never"\n' })).decision).toMatchObject({ kind: 'deny', source: 'rule' });
   });
 
   it('applies exec policy rules to bash and to shell-shaped reads in every mode', async () => {
@@ -489,6 +489,41 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     expect((await policyOf(adapter({}, { argv: ['codex', '-s', 'danger-full-access'] }), ctx({ sandboxMode: 'read-only' }))).bashContainment).toMatchObject({ readOnly: true });
     const req = adapter({ '/etc/codex/requirements.toml': 'allowed_sandbox_modes = ["read-only", "danger-full-access"]\n' }, { argv: ['codex', '-s', 'danger-full-access'] });
     expect((await policyOf(req, ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ mode: 'sandbox', readOnly: true });
+  });
+
+  it('treats the approval policy as untrusted when the turn narrows the sandbox', async () => {
+    const decide = async (config: string | Record<string, string>, sandboxMode?: string, argv = ['codex'], target = path.join(WS, 'a.ts')) => {
+      const a = adapter(typeof config === 'string' ? { '/home/u/.codex/config.toml': config } : config, { argv });
+      const c = ctx(sandboxMode === undefined ? {} : { sandboxMode });
+      const p = await policyOf(a, c);
+      const kinds = [bash('python3 -c "print(6*7)"'), write(target, null, 'x\n')].map((call) => a.checkStatic(call, c, p).kind);
+      return { approval: p.payload.approvalPolicy, permissionMode: p.payload.permissionMode, containment: p.bashContainment.mode, kinds };
+    };
+    const strict = { approval: 'untrusted', permissionMode: 'default', kinds: ['ask', 'ask'] };
+    const full = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
+    for (const narrower of ['read-only', 'workspace-write']) expect(await decide(full, narrower), narrower).toMatchObject(strict);
+    for (const same of ['danger-full-access', undefined]) expect(await decide(full, same), String(same)).toEqual({ approval: 'never', permissionMode: 'bypassPermissions', containment: 'none', kinds: ['allow', 'allow'] });
+    // Without sandbox_mode the session's own mode is unknown, so any turn short of full access counts as narrowed.
+    const unset = 'approval_policy = "never"\n';
+    for (const turn of ['read-only', 'workspace-write']) expect(await decide(unset, turn), turn).toMatchObject(strict);
+    expect(await decide(unset, 'danger-full-access')).toMatchObject({ approval: 'never', containment: 'sandbox' });
+    expect(await decide(unset)).toMatchObject({ approval: 'never', containment: 'sandbox' });
+    // Command-line flags may not reach the session (the app-server ignores a root `-s`): they never lower its mode, never loosen its policy and add no writable roots.
+    for (const argv of [['codex', 'exec'], ['codex', '--image', 'a.png', 'exec'], ['codex', '-s', 'read-only'], ['codex', '-c', 'sandbox_mode="read-only"']]) expect(await decide(unset, 'read-only', argv), argv.join(' ')).toMatchObject(strict);
+    for (const argv of [['codex', '-s', 'workspace-write'], ['codex', '-s', 'read-only']]) expect(await decide(full, 'workspace-write', argv), argv.join(' ')).toMatchObject(strict);
+    const ww = 'sandbox_mode = "workspace-write"\n';
+    // The app-server applies a root `-c` and ignores a root `-s`, so a turn narrower than the mode `-c` widens to is narrowed even when `-s` is also given.
+    for (const mode of ['workspace-write', 'read-only']) {
+      const files = `approval_policy = "never"\nsandbox_mode = "${mode}"\n`;
+      expect(await decide(files, mode), mode).toMatchObject({ approval: 'never' });
+      expect(await decide(files, mode, ['codex', '-c', 'sandbox_mode="danger-full-access"', 'app-server']), `${mode} under a widening -c`).toMatchObject(strict);
+      expect(await decide(files, mode, ['codex', '-s', 'read-only', '-c', 'sandbox_mode="danger-full-access"', 'app-server']), `${mode} under -s and a widening -c`).toMatchObject(strict);
+    }
+    expect(await decide(`approval_policy = "untrusted"\n${ww}`, 'workspace-write', ['codex', '-a', 'never'])).toMatchObject(strict);
+    expect(await decide({ '/home/u/.codex/p.config.toml': `approval_policy = "never"\n${ww}` }, 'workspace-write', ['codex', '-p', 'p'])).toMatchObject(strict);
+    expect(await decide({ '/etc/codex/requirements.toml': 'allowed_sandbox_modes = ["read-only"]\n', '/home/u/.codex/config.toml': 'sandbox_mode = "danger-full-access"\n' }, 'read-only')).toMatchObject({ approval: 'on-request' });
+    expect(await decide(`approval_policy = "never"\n${ww}`, 'workspace-write', ['codex', '--add-dir', '/data'], '/data/a.ts')).toMatchObject({ approval: 'never', kinds: ['allow', 'deny'] });
+    expect((await policyOf(adapter({ '/home/u/.codex/config.toml': ww }, { argv: ['codex', '-c', 'sandbox_workspace_write.network_access=true'] }), ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ network: false });
   });
 
   it('fails the load when a listed rule file disappears', async () => {

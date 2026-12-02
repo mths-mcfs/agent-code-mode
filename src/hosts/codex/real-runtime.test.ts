@@ -20,7 +20,7 @@ describe.runIf(process.platform === 'linux' || process.platform === 'darwin')('C
 
   async function dispatcher(mode: string) {
     const c: SessionContext = { host: 'codex', cwd: ws, roots: [], permissionMode: 'default', sources: {}, sandboxMode: mode };
-    const a = new CodexHostAdapter({ io: () => memoryIo({ argv: ['codex', '-s', mode, '-a', 'never'], dirs: [ws] }), stateDir: path.join(base, 'state'), tmpDirs: { slashTmp: '/tmp', tmpdir: null } });
+    const a = new CodexHostAdapter({ io: () => memoryIo({ files: { '/home/u/.codex/config.toml': `sandbox_mode = "${mode}"\n` }, argv: ['codex', '-a', 'never'], dirs: [ws] }), stateDir: path.join(base, 'state'), tmpDirs: { slashTmp: '/tmp', tmpdir: null } });
     const policy = await a.loadPolicy(c);
     if ('error' in policy) throw new Error(policy.error);
     return new Dispatcher({ adapter: a, tools: new NodeToolRuntime({ stateDir: path.join(base, 'state') }), ctx: c, policy });
