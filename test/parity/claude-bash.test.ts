@@ -3,11 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  COMMANDS,
   HOST_MODEL,
   SETUPS,
   adapterVerdicts,
   claudeVersion,
+  commandsOf,
   looser,
   makeWorld,
   matrix,
@@ -34,7 +34,7 @@ describe.skipIf(process.platform === 'win32')('Claude bash parity with the insta
     expect(header?.model).toBe(HOST_MODEL);
     const keys = rows.map((r) => `${r.setup}\t${r.command}`);
     expect(new Set(keys).size).toBe(keys.length);
-    expect(keys.sort()).toEqual(SETUPS.flatMap((s) => COMMANDS.map((c) => `${s.id}\t${c}`)).sort());
+    expect(keys.sort()).toEqual(SETUPS.flatMap((s) => commandsOf(s).map((c) => `${s.id}\t${c}`)).sort());
   });
 
   it('the adapter is never looser than the host', { timeout: 120_000 }, async () => {
@@ -42,7 +42,7 @@ describe.skipIf(process.platform === 'win32')('Claude bash parity with the insta
     const rows: Row[] = [];
     for (const setup of SETUPS) {
       const verdicts = await adapterVerdicts(setup);
-      for (const [i, command] of COMMANDS.entries()) {
+      for (const [i, command] of commandsOf(setup).entries()) {
         const recorded = host.find((r) => r.setup === setup.id && r.command === command);
         const adapter = verdicts[i];
         if (recorded !== undefined && adapter !== undefined) rows.push({ setup: setup.id, command, host: recorded.host, adapter });

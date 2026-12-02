@@ -26,10 +26,15 @@ export interface Operand {
   readonly tilde?: 'literal' | 'unknown';
   /** Written as `NAME=VALUE` with a value known only at run time because of a tilde: still an assignment to `env`. */
   readonly assignment?: true;
+  /** The target of a `<` redirection, which is only read. */
+  readonly input?: true;
 }
 
 export interface Removal {
+  readonly command: 'rm' | 'rmdir';
   readonly recursive: boolean;
+  /** `rmdir -p`: also removes each parent directory of a target. */
+  readonly parents: boolean;
   readonly targets: readonly Operand[];
 }
 
@@ -248,7 +253,7 @@ export class BashAnalyzer {
     if (REDIR_HDOC.has(redir.op) || redir.op === RedirOperator.WordHdoc || redir.word === null) return;
     const target = this.#word(redir.word, ctx);
     if (REDIR_DUP.has(redir.op) && target.value !== undefined && /^(\d+-?|-)$/.test(target.value)) return;
-    this.#redirects.push(target);
+    this.#redirects.push(redir.op === RedirOperator.RdrIn ? { ...target, input: true } : target);
   }
 
   #callExpr(call: CallExpr, ctx: Ctx): void {
@@ -301,9 +306,10 @@ export class BashAnalyzer {
       if (NAME_REBINDERS.has(base) && operands.length > 0) this.#uncertain.push(`\`${base}\` rebinds command names, so later commands cannot be matched by name`);
       if (base === 'rm' || base === 'rmdir') {
         // An unquoted run-time word may split into flags such as `-rf`.
-        const recursive = operands.some((o) => (o.value === undefined ? !/^["']/.test(o.raw) : /^-[a-zA-Z]*[rR]/.test(o.value) || o.value === '--recursive'));
+        const recursive = operands.some((o) => (o.value === undefined ? !/^["']/.test(o.raw) : /^--r|^-[a-zA-Z]*[rR]/.test(o.value)));
         const targets = operands.filter((o) => o.value === undefined || !o.value.startsWith('-'));
-        this.#removals.push({ recursive, targets: targets.map((o) => (o.tilde === undefined ? o : { ...o, value: pathOf(o) })) });
+        const parents = base === 'rmdir' && operands.some((o) => o.value !== undefined && (/^--p/.test(o.value) || /^-[a-z]*p/.test(o.value)));
+        this.#removals.push({ command: base, recursive, parents, targets: targets.map((o) => (o.tilde === undefined ? o : { ...o, value: pathOf(o) })) });
       }
       if (SHELLS.has(base)) this.#shell(current, ctx);
       if (base === 'find') this.#findExec(current, ctx);

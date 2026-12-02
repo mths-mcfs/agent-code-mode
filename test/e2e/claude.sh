@@ -47,9 +47,9 @@ run_case() {
   shift 2
   local dir="$work/$name"
   local project="$dir/project" log="$dir/run-log.jsonl"
-  rm -rf "$dir"
-  mkdir -p "$project/.claude"
-  cp "$repo/test/e2e/deny-rm.sh" "$project/.claude/deny-rm.sh"
+  rm -rf "$dir" || return 1
+  mkdir -p "$project/.claude" || return 1
+  cp "$repo/test/e2e/deny-rm.sh" "$project/.claude/deny-rm.sh" || return 1
   (cd "$project" && node "$cli" install --host claude --scope project --local --write >"$dir/install.txt") || return 1
 
   node - "$project" "$log" "$sandbox" <<'JS' || return 1

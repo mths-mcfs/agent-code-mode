@@ -203,27 +203,45 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     if (posix) expect(await authorize(s, bash('git status', s.project))).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
-  it.skipIf(!posix)('applies Read and Edit deny and ask rules to the files a command names, and refuses one whose files cannot be established', async () => {
-    const permissions = { deny: ['Read(./.env)', 'Edit(./.claude/**)'], ask: ['Read(~/notes/**)'] };
+  it.skipIf(!posix)('applies Read rules to the files a command reads and Edit rules to those it writes, and refuses one whose files cannot be established', async () => {
+    const permissions = { deny: ['Read(./.env)', 'Read(./secrets/**)', 'Edit(./.claude/**)', 'Edit(./notes.txt)'], ask: ['Read(~/notes/**)'] };
     for (const sandbox of [undefined, { enabled: true, filesystem: { disabled: true } }]) {
       const s = await setup({ user: { permissions, ...(sandbox === undefined ? {} : { sandbox }) }, mode: 'bypassPermissions' });
-      const kinds = Object.fromEntries(
-        ['cat .env', 'head -n 1 .env', 'cp .env copy.txt', 'sort -o.env a.txt', 'sort -ro.env a.txt', 'sed -f.env a.txt', 'echo x > .claude/settings.local.json', 'cat ~/notes/a.txt', 'cat a.txt | grep x', 'cat a.txt', 'git status'].map((c) => [c, check(s, bash(c, s.project))]),
-      );
-      expect(kinds).toEqual({
+      const expected = {
         'cat .env': 'deny',
         'head -n 1 .env': 'deny',
         'cp .env copy.txt': 'deny',
         'sort -o.env a.txt': 'deny',
         'sort -ro.env a.txt': 'deny',
         'sed -f.env a.txt': 'deny',
+        'sed -fsecrets/api=key a.txt': 'deny',
+        'sort -o.claude/commands/x=y.md a.txt': 'deny',
+        'sort -o .claude/x a.txt': 'deny',
         'echo x > .claude/settings.local.json': 'deny',
+        'touch .claude/x': 'deny',
+        'echo x > notes.txt': 'deny',
+        'sort -uo notes.txt a.txt': 'deny',
+        'sort --output notes.txt a.txt': 'deny',
+        'cp a.txt notes.txt': 'deny',
+        './cat notes.txt': 'deny',
+        'cat a.txt > notes.txt': 'deny',
+        'cat notes.txt': 'allow',
+        'cat -n notes.txt': 'allow',
+        'cat < notes.txt': 'allow',
+        'sort -u notes.txt': 'allow',
+        'grep -e.git notes.txt': 'allow',
         'cat ~/notes/a.txt': 'ask',
         'cat a.txt | grep x': 'ask',
         'cat a.txt': 'allow',
         'git status': 'allow',
-      });
+      };
+      expect(Object.fromEntries(Object.keys(expected).map((c) => [c, check(s, bash(c, s.project))]))).toEqual(expected);
     }
+  });
+
+  it('keeps an exact rule approving a search whose pattern is glued to its option, outside bypassPermissions', async () => {
+    const s = await setup({ user: { permissions: { allow: ['Bash(grep -e.git notes.txt)'] } }, mode: 'default' });
+    expect(check(s, bash('grep -e.git notes.txt', s.project))).toBe('allow');
   });
 
   it.skipIf(!posix)('applies a Read deny rule to the file a symlink a command names leads to', async () => {
@@ -240,16 +258,38 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     const s = await setup({ mode: 'bypassPermissions' });
     const critical = ['rm -rf /usr/', 'rm -rf /usr//', 'rmdir /tmp/', 'rm -rf /mnt/data', 'rm -rf /media/alex/USB', 'rm -rf /run/media/alex/USB/build', 'rm /mnt/data/*', 'rm -rf /Volumes/USB'];
     critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/', 'rm -rf cache/*/../../../project', 'rm -rf cache/[ab]/../..');
-    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B');
-    // A Windows path's backslashes are escapes to bash, not separators.
-    if (posix) critical.push(`rm -rf ${path.dirname(s.project)}/[p]roject`);
+    critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B', 'rm -rf /volumes/USB', 'rm -rf /VOLUMES/usb/build', 'rm -rf /system/volumes/data', 'rm --recurs /mnt/data');
+    critical.push('rm -rf ../*', 'rm -rf ../lib/*', 'rmdir -p x/*', 'rm -rf cache/[ab]/../x', 'rm -rf ../[p]roject', 'rm -rf ../proj*', 'cd sub && rm -rf ./..', 'rm -rf */dist', 'rm -rf /*/bin');
     for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
     const deep = ['rm -rf /Volumes/USB/proj/dist', 'rm -rf /mnt/data/proj/build', 'rm -rf /mnt/c/Users/me/proj/node_modules'];
-    for (const command of ['rm /mnt/data/old.log', 'rm -rf build/[ab]', 'rm *.log', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
+    // Only a recursive removal or a trailing `*` glob of a drive asks, as in Claude Code.
+    const files = ['rm /mnt/data/old.log', 'rm -f /media/example/cleanup-[0-9].log', 'rmdir /mnt/data/*'];
+    for (const command of [...files, 'rm -rf build/[ab]', 'rm -rf packages/*/dist', 'rm -rf /mnt/data/*/build', 'rm -rf ../tmp-[0-9]', 'rm *.log', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
     // Deep on a drive, an exact rule still approves the removal outside bypassPermissions.
     if (!posix) return;
     const exact = await setup({ user: { permissions: { allow: deep.map((c) => `Bash(${c})`), additionalDirectories: ['/Volumes/USB/proj', '/mnt/data/proj', '/mnt/c/Users/me/proj'] } }, mode: 'default' });
     for (const command of deep) expect(check(exact, bash(command, exact.project)), command).toBe('allow');
+  });
+
+  it.skipIf(!posix)('refuses a trailing glob removal whose directory leads through a symlink to the project, home or root, or nowhere known, in every mode', async () => {
+    const commands = ['rm -rf node_modules/app/*', 'rm -rf node_modules/up/*', 'rm -rf h/*', 'rm -rf r/*', 'rm -rf dangling/*'];
+    const sandbox = { enabled: true, autoAllowBashIfSandboxed: true };
+    for (const [mode, user] of [['bypassPermissions', {}], ['default', { sandbox }]] as const) {
+      const s = await setup({ user, mode });
+      await mkdir(path.join(s.project, 'node_modules'));
+      await mkdir(path.join(s.project, 'build'));
+      await symlink('..', path.join(s.project, 'node_modules', 'app'));
+      await symlink('../..', path.join(s.project, 'node_modules', 'up'));
+      await symlink('build', path.join(s.project, 'out'));
+      await symlink('missing', path.join(s.project, 'dangling'));
+      await symlink(s.home, path.join(s.project, 'h'));
+      await symlink('/', path.join(s.project, 'r'));
+      for (const command of commands) {
+        expect(check(s, bash(command, s.project)), command).toBe('allow');
+        expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'ask', reason: expect.stringMatching(/through a symlink|real path cannot be established/) });
+      }
+      for (const command of ['rm -rf node_modules/*', 'rm -rf out/*', 'rm -rf missing/*']) expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'allow' });
+    }
   });
 
   it('stays refused in default mode and when disableBypassPermissionsMode turns bypass off', async () => {
@@ -349,6 +389,13 @@ describe('Bash parity with the host', () => {
     await mkdir(outside, { recursive: true });
     await symlink(outside, path.join(s.project, 'link-out'));
     expect(await authorize(s, bash('true', s.project))).toMatchObject({ kind: 'ask', reason: expect.stringContaining('hook rewrite') });
+  });
+
+  it.skipIf(!posix)('a hook rewrite into a removal that empties the project through a symlink asks', async () => {
+    const hooks = { PreToolUse: [{ matcher: 'Bash', hooks: [exampleHook('update', JSON.stringify({ command: 'rm -rf app/*' }))] }] };
+    const s = await setup({ user: { hooks }, mode: 'bypassPermissions' });
+    await symlink('.', path.join(s.project, 'app'));
+    expect(await authorize(s, bash('true', s.project))).toMatchObject({ kind: 'ask', reason: expect.stringContaining('hook rewrite: through a symlink') });
   });
 });
 
