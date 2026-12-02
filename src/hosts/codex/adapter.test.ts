@@ -521,6 +521,7 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     }
     expect(await decide(`approval_policy = "untrusted"\n${ww}`, 'workspace-write', ['codex', '-a', 'never'])).toMatchObject(strict);
     expect(await decide({ '/home/u/.codex/p.config.toml': `approval_policy = "never"\n${ww}` }, 'workspace-write', ['codex', '-p', 'p'])).toMatchObject(strict);
+    expect(await decide({ '/etc/codex/requirements.toml': 'allowed_sandbox_modes = ["read-only"]\n', '/home/u/.codex/config.toml': 'sandbox_mode = "danger-full-access"\n' }, 'read-only')).toMatchObject({ approval: 'on-request' });
     expect(await decide(`approval_policy = "never"\n${ww}`, 'workspace-write', ['codex', '--add-dir', '/data'], '/data/a.ts')).toMatchObject({ approval: 'never', kinds: ['allow', 'deny'] });
     expect((await policyOf(adapter({ '/home/u/.codex/config.toml': ww }, { argv: ['codex', '-c', 'sandbox_workspace_write.network_access=true'] }), ctx({ sandboxMode: 'workspace-write' }))).bashContainment).toMatchObject({ network: false });
   });

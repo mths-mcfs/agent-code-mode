@@ -150,7 +150,11 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       // the turn is compared with the widest of the files' mode, the merged TOML mode (including `-c`, before `-s`), and
       // the effective mode with all flags. Without sandbox_mode in the config files, Codex derives it from project trust.
       const files = loadCodexConfig(ctx.cwd, { ...io, parentArgv: () => ['codex'] });
-      const mergedSandbox = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === getPath(config.merged, ['sandbox_mode']));
+      const rawMerged = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === getPath(config.merged, ['sandbox_mode']));
+      const allowedModes = config.requirements?.allowedSandboxModes;
+      const mergedSandbox = rawMerged !== undefined && allowedModes !== undefined && !allowedModes.includes(rawMerged)
+        ? SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => allowedModes.includes(m))
+        : rawMerged;
       const narrower = getPath(files.merged, ['sandbox_mode']) === undefined
         ? turn !== 'danger-full-access'
         : rank(turn) < Math.max(rank(files.sandboxMode), rank(config.sandboxMode), mergedSandbox === undefined ? -1 : rank(mergedSandbox));
