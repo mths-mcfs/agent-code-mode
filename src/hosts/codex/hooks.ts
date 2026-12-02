@@ -321,9 +321,11 @@ function appendPluginHooks(out: HookHandler[], states: HookStates, config: Codex
     const inlinePrefix = `${plugin.id}:plugin.json#hooks[`;
     const defaultSource = `${plugin.id}:hooks/hooks.json`;
     const hasBoth = plugin.sources.some((s) => s.keySource.startsWith(inlinePrefix)) && plugin.sources.some((s) => s.keySource === defaultSource);
-    const contents = hasBoth && states.readable ? plugin.contentHash() : undefined;
-    const currentApproval = (prefix: string): boolean =>
-      contents !== undefined && [...states.states].some(([key, s]) => key.startsWith(prefix) && s.enabled !== false && s.trusted_hash !== undefined && s.trusted_content_hash === contents);
+    const active = hasBoth && states.readable
+      ? [...states.states].filter(([key, s]) => (key.startsWith(inlinePrefix) || key.startsWith(`${defaultSource}:`)) && s.enabled !== false && s.trusted_hash !== undefined && s.trusted_content_hash !== undefined)
+      : [];
+    const contents = active.length > 0 ? plugin.contentHash() : undefined;
+    const currentApproval = (prefix: string): boolean => contents !== undefined && active.some(([key, s]) => key.startsWith(prefix) && s.trusted_content_hash === contents);
     const skipDefault = currentApproval(inlinePrefix);
     const skipInline = !skipDefault && currentApproval(`${defaultSource}:`);
     for (const s of plugin.sources) {

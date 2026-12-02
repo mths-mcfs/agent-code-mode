@@ -185,7 +185,7 @@ function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[]
   const manifest = file === undefined ? undefined : read(file);
   // Without a valid manifest Codex loads nothing of the plugin; serde also accepts a JSON array as the struct's fields.
   if (file === undefined || (!isObject(manifest) && !Array.isArray(manifest))) return out;
-  const hooks = isObject(manifest) ? manifest['hooks'] : undefined;
+  const hooks = isObject(manifest) ? manifest['hooks'] : manifest[7];
   let entries: unknown[] = Array.isArray(hooks) ? hooks : [hooks];
   // Codex's parser also takes one hooks file written as the list of its two fields.
   const [description, events] = entries;

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -290,7 +290,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
-  it('falls back to hooks/hooks.json for a JSON-array manifest', async () => {
+  it('falls back to hooks/hooks.json for a JSON-array manifest and reads positional hooks at index 7', async () => {
     const home = codexHome(enable());
     const root = install(home, { '.codex-plugin/plugin.json': '[]', 'hooks/hooks.json': HOOKS, 'hooks/guard.sh': GUARD });
     expect(await (await session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] }))('ls')).toMatchObject(unverified('no approval'));
@@ -298,6 +298,10 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     const authorize = await session(home);
     expect(await authorize('ls')).toEqual(ALLOW);
     expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+    const posHome = codexHome(enable());
+    const posRoot = install(posHome, { '.codex-plugin/plugin.json': JSON.stringify(['guard', null, null, [], null, null, null, './custom.json', null, null]), 'custom.json': HOOKS, 'hooks/guard.sh': GUARD });
+    writeFileSync(path.join(posHome, 'config.toml'), enable() + state({ ...APPROVAL, trusted_content_hash: contents(posRoot) }, { source: 'custom.json' }));
+    expect(await (await session(posHome))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
   it('ignores a stale hooks/hooks.json approval once a current inline hook approval establishes the active source', async () => {
@@ -309,6 +313,18 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     const authorize = await session(home);
     expect(await authorize('ls')).toEqual(ALLOW);
     expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it.skipIf(process.platform === 'win32')('does not fingerprint a dual-source plugin when it has no hook approvals', async () => {
+    const home = codexHome(enable());
+    const root = install(home, { '.codex-plugin/plugin.json': JSON.stringify({ name: 'guard', hooks: JSON.parse(HOOKS) }), 'hooks/hooks.json': HOOKS, 'asset.txt': 'x' });
+    const asset = path.join(root, 'asset.txt');
+    chmodSync(asset, 0o000);
+    try {
+      expect(await (await session(home))('ls')).toEqual(ALLOW);
+    } finally {
+      chmodSync(asset, 0o644);
+    }
   });
 
   it.each<[string, Files]>([
