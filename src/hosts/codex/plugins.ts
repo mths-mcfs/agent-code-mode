@@ -25,7 +25,7 @@ import { z } from 'zod';
 import { ConfigError, type CodexConfig, type ConfigIo } from './config.js';
 
 export interface PluginHookSource {
-  /** `<plugin>@<marketplace>:<path in the plugin>`, the prefix of the hook trust keys (without the path when `problem` hides it). */
+  /** `<plugin>@<marketplace>:<path in the plugin>`, the prefix of the hook trust keys; empty with `problem`. */
   readonly keySource: string;
   /** For messages: the file the hooks come from. */
   readonly file: string;
@@ -35,9 +35,8 @@ export interface PluginHookSource {
   readonly problem?: string;
 }
 
-export interface InstalledPlugin {
+export interface CandidatePlugin {
   readonly id: string;
-  readonly root: string;
   /** True when the config enables the plugin; false when only a remote install could. */
   readonly enabledByConfig: boolean;
   /** Variables Codex sets for the plugin's hooks and substitutes as `${NAME}` in their commands. */
@@ -131,13 +130,13 @@ function manifestPath(raw: string): { readonly rel: string } | 'ignored' | 'unkn
 
 function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[] {
   const out: PluginHookSource[] = [];
-  const read = (file: string, keySource: string): unknown => {
+  const read = (file: string): unknown => {
     // Codex skips what is not a file, is not JSON or is not there.
     if (io.entry(file)?.isFile !== true) return undefined;
     try {
       return parseJson(io.readFile(file));
     } catch (err) {
-      out.push({ keySource, file, problem: err instanceof Error ? err.message : String(err) });
+      out.push({ keySource: '', file, problem: err instanceof Error ? err.message : String(err) });
       return undefined;
     }
   };
@@ -147,18 +146,18 @@ function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[]
   const files = new Set<string>([DEFAULT_HOOKS_FILE]);
   for (const rel of MANIFESTS) {
     const file = path.join(root, rel);
-    const manifest = read(file, `${id}:`);
+    const manifest = read(file);
     const hooks = isObject(manifest) ? manifest['hooks'] : undefined;
     (Array.isArray(hooks) ? hooks : [hooks]).forEach((entry: unknown, index) => {
       if (typeof entry !== 'string') return add(`${id}:plugin.json#hooks[${index}]`, file, entry);
       const p = manifestPath(entry);
-      if (p === 'unknown') out.push({ keySource: `${id}:`, file, problem: `the trust key of its hooks path ${JSON.stringify(entry)} is unknown` });
+      if (p === 'unknown') out.push({ keySource: '', file, problem: `the trust key of its hooks path ${JSON.stringify(entry)} is unknown` });
       else if (p !== 'ignored') files.add(p.rel);
     });
   }
   for (const rel of files) {
     const file = path.join(root, rel);
-    add(`${id}:${rel}`, file, read(file, `${id}:${rel}:`));
+    add(`${id}:${rel}`, file, read(file));
   }
   return out;
 }
@@ -207,11 +206,12 @@ export function pluginContentHash(io: ConfigIo, root: string): string | undefine
 }
 
 /**
- * Installed plugins whose hooks Codex may run. A config plugin with no
- * installation, or an id Codex cannot parse, contributes no hooks. Throws
- * when it is unclear which installed version of an enabled plugin is active.
+ * Plugins whose hooks Codex may run: the enabled ones, with no hooks when
+ * not installed, and the installed ones the account may enable. An id Codex
+ * cannot parse is left out. Throws when it is unclear which installed version
+ * of an enabled plugin is active.
  */
-export function installedPlugins(config: CodexConfig, io: ConfigIo): InstalledPlugin[] {
+export function candidatePlugins(config: CodexConfig, io: ConfigIo): CandidatePlugin[] {
   const parsed = PluginsSchema.safeParse(config.merged['plugins'] ?? {});
   if (!parsed.success) throw new ConfigError('[plugins] must be a table of plugin tables');
   const configured = new Map(Object.entries(parsed.data).map(([id, p]) => [id, p.enabled !== false]));
@@ -220,7 +220,7 @@ export function installedPlugins(config: CodexConfig, io: ConfigIo): InstalledPl
   for (const marketplace of io.listDir(cache)) {
     for (const plugin of io.listDir(path.join(cache, marketplace.name))) ids.add(`${plugin.name}@${marketplace.name}`);
   }
-  const out: InstalledPlugin[] = [];
+  const out: CandidatePlugin[] = [];
   for (const id of [...ids].sort()) {
     const parts = splitId(id);
     if (parts === undefined) continue;
@@ -233,11 +233,11 @@ export function installedPlugins(config: CodexConfig, io: ConfigIo): InstalledPl
       throw new ConfigError(`plugin ${JSON.stringify(id)} is enabled, but it is unclear which installed version Codex loads (${[...versions].sort().join(', ')}); remove the old ones or disable the plugin to use this server`);
     }
     const data = path.join(config.codexHome, 'plugins', 'data', `${parts.plugin}-${parts.marketplace}`);
+    if (enabledByConfig && versions.length === 0) out.push({ id, enabledByConfig, env: {}, sources: [], contentHash: () => undefined });
     for (const version of versions) {
       const root = path.join(base, version);
       out.push({
         id,
-        root,
         enabledByConfig,
         env: { PLUGIN_ROOT: root, CLAUDE_PLUGIN_ROOT: root, PLUGIN_DATA: data, CLAUDE_PLUGIN_DATA: data },
         sources: hookSources(io, id, root),

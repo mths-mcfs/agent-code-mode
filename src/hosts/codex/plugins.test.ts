@@ -134,7 +134,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     ['never approved: Codex skips the hook', '', ALLOW],
     ['only a content hash: not an approval', state({ trusted_content_hash: CODEX_CONTENT_HASH }), ALLOW],
     ['approved, then turned off', state({ ...APPROVAL, enabled: false }), ALLOW],
-    ['another declaration was approved', state({ ...APPROVAL, trusted_hash: 'sha256:other' }), unverified('changed after it was approved')],
+    ['these contents were approved through another hook, but not this declaration', `${state({ ...APPROVAL, trusted_hash: 'sha256:other', trusted_content_hash: 'sha256:old' })}[hooks.state."${ID}:hooks/hooks.json:session_start:0:0"]\ntrusted_hash = "sha256:x"\ntrusted_content_hash = "${CODEX_CONTENT_HASH}"\n`, unverified('(it changed after it was approved')],
     ['an approval from before content hashes', state({ trusted_hash: CODEX_DECLARATION_HASH }), unverified('does not cover the contents')],
     ['other contents were approved', state({ ...APPROVAL, trusted_content_hash: 'sha256:other' }), unverified('contents of its plugin changed')],
     ['an approval that cannot be parsed', state({ ...APPROVAL, enabled: 'yes' }), unverified('could not be parsed')],
@@ -158,6 +158,43 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(await authorize('ls')).toMatchObject(unverified('contents of its plugin changed'));
   });
 
+  it.each<[string, Files | null]>([
+    ['the plugin is gone', null],
+    ['the hooks file is gone', { 'hooks/guard.sh': GUARD }],
+    ['the hooks file is not JSON', { ...PLUGIN, 'hooks/hooks.json': '{' }],
+    ['the hooks file declares another format', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http"}]}]}}' }],
+    ['the hooks file declares nothing', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[]}}' }],
+    ['the matcher no longer covers the call', { ...PLUGIN, 'hooks/hooks.json': HOOKS.replace('"Bash"', '"Other"') }],
+    ['the manifest names the file in a way that hides its trust key', { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./pre.json"}', 'hooks/pre.json': HOOKS }],
+  ])('refuses the load when an approved hook cannot be found: %s', async (_name, files) => {
+    const home = codexHome(enable() + state(APPROVAL));
+    if (files !== null) install(home, files);
+    await expect(session(home)).rejects.toThrow('"guard@example" has an approved hook');
+    // Turning the hook off, or the plugin, lifts it.
+    for (const config of [enable() + state({ ...APPROVAL, enabled: false }), enable(ID, false) + state(APPROVAL)]) {
+      writeFileSync(path.join(home, 'config.toml'), config);
+      expect(await (await session(home))('ls')).toEqual(ALLOW);
+    }
+  });
+
+  it('accepts that an approved hook is gone once the current contents are approved through another hook', async () => {
+    const stale = state({ ...APPROVAL, trusted_content_hash: 'sha256:old' }, { source: 'old.json' });
+    const home = codexHome(enable() + stale);
+    install(home, PLUGIN);
+    await expect(session(home)).rejects.toThrow('has an approved hook');
+    writeFileSync(path.join(home, 'config.toml'), enable() + stale + state(APPROVAL));
+    expect(await (await session(home))('ls')).toEqual(ALLOW);
+    expect(await (await session(home))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
+  it('refuses the load when the current contents are approved with a hook it does not find', async () => {
+    const home = codexHome('');
+    const root = install(home, { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./pre.json"}', 'hooks/pre.json': HOOKS });
+    const approval = { ...APPROVAL, trusted_content_hash: contents(root) };
+    writeFileSync(path.join(home, 'config.toml'), enable() + state(approval, { source: 'hooks/pre.json' }));
+    await expect(session(home)).rejects.toThrow('has an approved hook');
+  });
+
   it('does not let --dangerously-bypass-hook-trust stand for a plugin approval', async () => {
     const argv = ['codex', '--dangerously-bypass-hook-trust'];
     const home = codexHome(enable());
@@ -179,7 +216,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     install(home, PLUGIN, { version: '10.0.0-beta.1' });
     await expect(session(home)).rejects.toThrow('unclear which installed version');
     install(home, { '.codex-plugin/plugin.json': '{"name":"guard"}' }, { version: 'local' });
-    expect(await (await session(home))('rm x')).toEqual(ALLOW);
+    await expect(session(home)).rejects.toThrow('has an approved hook');
   });
 
   it.each<[string, string, string, object]>([
@@ -213,16 +250,15 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
   it.each<[string, Files]>([
     ['a hooks file in another format', { 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
     ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./hooks.json"}' }],
-  ])('refuses the load for hooks it cannot read only when one is approved: %s', async (_name, files) => {
+  ])('ignores hooks it cannot read when none can run, and refuses the load under --dangerously-bypass-hook-trust: %s', async (_name, files) => {
     const home = codexHome(enable());
     install(home, files);
     expect(await (await session(home))('ls')).toEqual(ALLOW);
-    writeFileSync(path.join(home, 'config.toml'), enable() + state(APPROVAL));
-    await expect(session(home)).rejects.toThrow('cannot read the hooks of plugin "guard@example"');
+    await expect(session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] })).rejects.toThrow('cannot read the hooks of plugin "guard@example"');
   });
 
   it('skips what Codex skips: paths outside the plugin, folders and files that are not JSON', async () => {
-    const home = codexHome(enable() + state(APPROVAL));
+    const home = codexHome(enable());
     install(home, { '.codex-plugin/plugin.json': '{"hooks":["../x.json","/x.json","x.json","./hooks"]}', 'hooks/hooks.json': '{' });
     expect(await (await session(home))('ls')).toEqual(ALLOW);
     expect(await (await session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] }))('ls')).toEqual(ALLOW);
