@@ -2,7 +2,7 @@
  * Codex PreToolUse hooks: discovery, trust, matching, execution and output
  * semantics.
  *
- * Reference: openai/codex rust-v0.169.0 (commit d32063f96c2d):
+ * Reference: openai/codex rust-v0.169.0 (commit d32063f96c2d), plugin hooks rust-v0.172.0:
  * `codex-rs/hooks/src/engine/{discovery,matcher,dispatcher,command_runner,output_parser}.rs`,
  * `hooks/src/events/pre_tool_use.rs`, `hooks/src/config_rules.rs`,
  * `hooks/src/{lib,schema}.rs`, `config/src/fingerprint.rs`,
@@ -10,19 +10,28 @@
  *
  * Discovery: each active config layer contributes `<folder>/hooks.json` and
  * the inline `[hooks]` table of its config.toml; `/etc/codex/requirements.toml`
- * contributes managed inline hooks. An enabled plugin fails the load: the
- * hooks of its active installation cannot be verified.
+ * contributes managed inline hooks. Installed plugins contribute the hooks of
+ * their active installation (`plugins.ts`).
  *
  * Trust: Codex runs a non-managed hook only when the user config has
  * `[hooks.state."<source path>:pre_tool_use:<group>:<handler>"]` with
  * `trusted_hash` equal to the hook's current hash and `enabled` not false.
  * The hash is `sha256:` + SHA-256 of the key-sorted JSON of
- * `{event_name, matcher, hooks: [normalized handler]}`. Managed layers are
- * trusted; `--dangerously-bypass-hook-trust` trusts everything.
+ * `{event_name, matcher, hooks: [normalized handler]}`. A plugin hook's
+ * source is `<plugin>@<marketplace>:<path in the plugin>`, and its entry
+ * must also have `trusted_content_hash` equal to the installation's content
+ * hash. Managed layers are trusted; `--dangerously-bypass-hook-trust`
+ * trusts everything.
  *
  * A hook whose trust cannot be decided (`-c` session-flag hooks, every hook
  * when `[hooks.state]` cannot be parsed) or whose matcher cannot be evaluated
- * exactly never runs: a call it matches is denied before any hook starts.
+ * exactly never runs: a call it matches is denied before any hook starts. So
+ * is a call matched by an approved plugin hook that Codex would fail to run
+ * (its declaration or the plugin's contents changed) or that this server
+ * cannot confirm (an approval without a content hash, a plugin the config
+ * does not enable, `--dangerously-bypass-hook-trust` without an approval).
+ * An approved plugin hook that can no longer be found fails the load, and so
+ * does an enabled plugin that is not installed.
  */
 
 import { createHash } from 'node:crypto';
@@ -31,6 +40,7 @@ import { z } from 'zod';
 import { runCommandHook, type CommandHookResult } from '../../core/command-hook.js';
 import type { DenySource } from '../../core/types.js';
 import { ConfigError, getPath, isTable, type CodexConfig, type ConfigIo, type TomlTable } from './config.js';
+import { candidatePlugins, type CandidatePlugin } from './plugins.js';
 import { rustRegexToJs } from './rust-regex.js';
 import { shellQuote } from './shell.js';
 
@@ -46,11 +56,17 @@ export type HookMatcher =
 export interface HookHandler {
   readonly key: string;
   readonly sourcePath: string;
-  readonly origin: 'layer' | 'requirements' | 'session-flags';
+  readonly origin: 'layer' | 'requirements' | 'session-flags' | 'plugin';
   readonly matcher: HookMatcher;
-  readonly handler: { readonly type: 'command'; readonly command: string } | { readonly type: 'mcp_tool'; readonly server: string; readonly tool: string };
+  readonly handler:
+    | { readonly type: 'command'; readonly command: string; readonly env?: Readonly<Record<string, string>> }
+    | { readonly type: 'mcp_tool'; readonly server: string; readonly tool: string };
   readonly timeoutSec: number;
   readonly mode: HookTrustMode;
+  /** Plugin hooks: why the hook is unverified. */
+  readonly reason?: string;
+  /** Plugin hooks: whether the plugin's files are still the approved ones. Codex checks it every time it runs the hook. */
+  readonly contentsApproved?: () => boolean;
   /** Codex hash of the handler (for trust and for diagnostics). */
   readonly hash: string;
 }
@@ -106,6 +122,7 @@ const HookStateSchema = z.looseObject({
 });
 
 type MatcherGroup = z.infer<typeof MatcherGroupSchema>;
+type HookState = z.infer<typeof HookStateSchema>;
 
 // Hash (config/src/fingerprint.rs `version_for_toml`).
 
@@ -182,13 +199,13 @@ export function matcherMatches(m: HookMatcher, names: readonly string[]): boolea
 }
 
 interface HookStates {
-  readonly states: ReadonlyMap<string, z.infer<typeof HookStateSchema>>;
+  readonly states: ReadonlyMap<string, HookState>;
   /** False when `[hooks.state]` could not be parsed: trust is then unknown. */
   readonly readable: boolean;
 }
 
 function readHookStates(config: CodexConfig): HookStates {
-  const states = new Map<string, z.infer<typeof HookStateSchema>>();
+  const states = new Map<string, HookState>();
   let readable = true;
   for (const layer of config.layers) {
     // User-level state, in layer precedence: user config, profile, session flags.
@@ -212,16 +229,30 @@ function readHookStates(config: CodexConfig): HookStates {
         ...prev,
         ...(parsed.data.enabled === undefined ? {} : { enabled: parsed.data.enabled }),
         ...(parsed.data.trusted_hash === undefined ? {} : { trusted_hash: parsed.data.trusted_hash }),
+        ...(parsed.data.trusted_content_hash === undefined ? {} : { trusted_content_hash: parsed.data.trusted_content_hash }),
       });
     }
   }
   return { states, readable };
 }
 
+/** Why an approved plugin hook cannot be trusted, or undefined when only the plugin's contents are left to check. */
+function pluginHookProblem(plugin: CandidatePlugin, state: HookState | undefined, hash: string): string | undefined {
+  if (!plugin.enabledByConfig) return 'config.toml does not enable its plugin, and whether the Codex account does is unknown here';
+  if (state?.trusted_hash === undefined) return 'it has no approval, only the bypass of hook trust';
+  if (state.trusted_hash !== hash) return 'it changed after it was approved; review it again in Codex';
+  if (state.trusted_content_hash === undefined) return 'its approval does not cover the contents of its plugin; approve it again with a current Codex';
+  return undefined;
+}
+
 interface Source {
+  /** The trust key prefix: the file path, or `<plugin id>:<path in the plugin>`. */
   readonly path: string;
   readonly origin: HookHandler['origin'];
   readonly managed: boolean;
+  readonly plugin?: CandidatePlugin;
+  /** Collects `<trust key> <hash>` of every handler that has one. */
+  readonly declared?: Set<string>;
 }
 
 function parseGroups(raw: unknown, where: string): MatcherGroup[] {
@@ -248,42 +279,79 @@ function appendGroups(out: HookHandler[], groups: readonly MatcherGroup[], sourc
         const cmd = platform === 'win32' ? (h.commandWindows ?? h.command_windows ?? h.command) : h.command;
         if (cmd.trim() === '') return skip('empty command');
         hash = commandHookHash({ matcher: matcherRaw, command: cmd, timeoutSec, async: h.async ?? false, statusMessage: h.statusMessage, additionalContextLimit: h.additionalContextLimit });
-        // Async hooks never change the decision in Codex; nothing to run here.
-        if (h.async === true) return;
-        handler = { type: 'command', command: cmd };
+        const env = source.plugin?.env;
+        // Codex hashes the command as written, then replaces `${NAME}` of the plugin variables.
+        const expanded = Object.entries(env ?? {}).reduce((c, [name, value]) => c.replaceAll(`\${${name}}`, () => value), cmd);
+        handler = { type: 'command', command: expanded, ...(env === undefined ? {} : { env }) };
       } else {
         if (h.server.trim() === '' || h.tool.trim() === '') return skip('empty MCP server or tool');
         hash = mcpHookHash(matcherRaw, h, timeoutSec);
         handler = { type: 'mcp_tool', server: h.server, tool: h.tool };
       }
+      source.declared?.add(`${key} ${hash}`);
+      // Async hooks never change the decision in Codex; nothing to run here.
+      if (h.type === 'command' && h.async === true) return;
       const state = states.states.get(key);
       // Managed hooks are always enabled; others can be disabled in the user config.
       if (!source.managed && state?.enabled === false) return;
+      const base = { key, sourcePath: source.path, origin: source.origin, matcher, handler, timeoutSec, hash };
+      const plugin = source.plugin;
+      if (plugin !== undefined) {
+        // Codex never runs a plugin hook without an approval.
+        if (states.readable && !config.bypassHookTrust && state?.trusted_hash === undefined) return;
+        const reason = states.readable ? pluginHookProblem(plugin, state, hash) : '[hooks.state] could not be parsed';
+        const approved = state?.trusted_content_hash;
+        out.push(reason === undefined ? { ...base, mode: 'trusted', contentsApproved: () => approved !== undefined && plugin.contentHash() === approved } : { ...base, mode: 'unverified', reason });
+        return;
+      }
       let mode: HookTrustMode | undefined;
       if (source.managed || config.bypassHookTrust) mode = 'trusted';
       else if (source.origin === 'session-flags' || !states.readable) mode = 'unverified';
       else if (state?.trusted_hash === hash) mode = 'trusted';
       if (mode === undefined) return; // Untrusted or modified: Codex skips it.
-      out.push({ key, sourcePath: source.path, origin: source.origin, matcher, handler, timeoutSec, mode, hash });
+      out.push({ ...base, mode });
     });
   });
 }
 
-const PluginEnabledSchema = z.record(z.string(), z.looseObject({ enabled: z.boolean().optional() }).catch({}));
-
-/**
- * Codex runs the hooks of each enabled plugin's active installation, which
- * is not recorded where this server can verify it; cached versions prove
- * neither that the active one has hooks nor that it has none. An enabled
- * plugin therefore fails the load: with plugins enabled every call is denied
- * until they are disabled (or `allow_managed_hooks_only` is required).
- */
-function checkPluginHooks(config: CodexConfig): void {
-  const plugins = PluginEnabledSchema.safeParse(config.merged['plugins'] ?? {});
-  if (!plugins.success) throw new ConfigError('[plugins] must be a table of plugin tables');
-  for (const [id, entry] of Object.entries(plugins.data)) {
-    if (entry.enabled === false) continue;
-    throw new ConfigError(`plugin ${JSON.stringify(id)} is enabled, but the hooks of its active installation cannot be verified; disable it to use this server`);
+function appendPluginHooks(out: HookHandler[], states: HookStates, config: CodexConfig, io: ConfigIo): void {
+  const declared = new Set<string>();
+  const plugins = candidatePlugins(config, io);
+  for (const plugin of plugins) {
+    const inlinePrefix = `${plugin.id}:plugin.json#hooks[`;
+    const defaultSource = `${plugin.id}:hooks/hooks.json`;
+    const hasBoth = plugin.sources.some((s) => s.keySource.startsWith(inlinePrefix)) && plugin.sources.some((s) => s.keySource === defaultSource);
+    const active = hasBoth && states.readable
+      ? [...states.states].filter(([key, s]) => (key.startsWith(inlinePrefix) || key.startsWith(`${defaultSource}:`)) && s.enabled !== false && s.trusted_hash !== undefined && s.trusted_content_hash !== undefined)
+      : [];
+    const contents = active.length > 0 ? plugin.contentHash() : undefined;
+    const currentApproval = (prefix: string): boolean => contents !== undefined && active.some(([key, s]) => key.startsWith(prefix) && s.trusted_content_hash === contents);
+    const skipDefault = currentApproval(inlinePrefix);
+    const skipInline = !skipDefault && currentApproval(`${defaultSource}:`);
+    for (const s of plugin.sources) {
+      if (skipDefault && s.keySource === defaultSource) continue;
+      if (skipInline && s.keySource.startsWith(inlinePrefix)) continue;
+      const groups = EventsSchema.safeParse(s.events ?? {});
+      const problem = s.problem ?? (groups.success ? undefined : (groups.error.issues[0]?.message ?? 'invalid'));
+      // Otherwise only an approved hook could run, and the check below finds it missing.
+      if (problem !== undefined && (!states.readable || config.bypassHookTrust)) throw new ConfigError(`cannot read the hooks of plugin ${JSON.stringify(plugin.id)} in ${s.file}: ${problem}`);
+      if (groups.success) appendGroups(out, groups.data.PreToolUse, { path: s.keySource, origin: 'plugin', managed: false, plugin, declared }, states, config, io.platform);
+    }
+  }
+  // An approved hook whose declaration is gone or changed leaves no matcher to say which calls it guarded.
+  // It is fine when the user reviewed the current contents through another hook of the plugin. A missing hook
+  // approved with exactly these contents is one Codex finds and this server does not.
+  for (const plugin of plugins) {
+    const approvals = [...states.states].filter(([key, s]) => key.startsWith(`${plugin.id}:`) && s.trusted_hash !== undefined && s.enabled !== false);
+    const lost = approvals.filter(([key, s]) => /:pre_tool_use:\d+:\d+$/.test(key) && !declared.has(`${key} ${s.trusted_hash}`));
+    const [first] = lost;
+    if (first === undefined) continue;
+    const contents = plugin.contentHash();
+    const reviewed = (entries: typeof approvals): boolean => contents !== undefined && entries.some(([, s]) => s.trusted_content_hash === contents);
+    if (reviewed(approvals) && !reviewed(lost)) continue;
+    throw new ConfigError(
+      `plugin ${JSON.stringify(plugin.id)} has an approved hook (${first[0]}) that its installed files no longer declare as approved; review the plugin's hooks again in Codex, or set enabled = false in that hook's [hooks.state] entry`,
+    );
   }
 }
 
@@ -330,7 +398,7 @@ export function discoverHooks(config: CodexConfig, io: ConfigIo): { hooks: HookH
       appendGroups(out, parseGroups(events, file), { path: file, origin, managed: layer.managed }, states, config, io.platform);
     }
   }
-  if (!managedOnly) checkPluginHooks(config);
+  if (!managedOnly) appendPluginHooks(out, states, config, io);
   if (out.some((h) => h.mode === 'unverified')) notes.push('calls matched by a hook whose trust cannot be verified are denied');
   return { hooks: out, notes };
 }
@@ -466,8 +534,9 @@ export async function runHooks(input: HookRunInput): Promise<HooksResult> {
   for (const h of matching) {
     const deny = (reason: string): HooksResult => ({ kind: 'deny', source: 'unsupported-config', reason: `hook ${h.key} ${reason}` });
     if (h.matcher.kind === 'unsupported') return deny(`has the matcher ${JSON.stringify(h.matcher.pattern)}, which cannot be evaluated exactly`);
-    if (h.mode === 'unverified') return deny('cannot run: its trust cannot be verified');
+    if (h.mode === 'unverified') return deny(`cannot run: its trust cannot be verified${h.reason === undefined ? '' : ` (${h.reason})`}`);
     if (h.handler.type === 'mcp_tool') return deny(`is an MCP tool hook (${h.handler.server}/${h.handler.tool}), which this server cannot run`);
+    if (h.contentsApproved?.() === false) return deny('cannot run: the contents of its plugin changed after it was approved; review it again in Codex');
   }
   const run = input.run ?? runCommandHook;
   const outcomes = await Promise.all(
@@ -475,6 +544,7 @@ export async function runHooks(input: HookRunInput): Promise<HooksResult> {
       if (h.handler.type !== 'command') return { kind: 'none' };
       const result = await run({
         command: hookShellCommand(h.handler.command, input.env, input.platform),
+        ...(h.handler.env === undefined ? {} : { env: h.handler.env }),
         stdin: input.stdin,
         cwd: input.cwd,
         timeoutMs: h.timeoutSec * 1000,

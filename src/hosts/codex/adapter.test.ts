@@ -196,11 +196,9 @@ describe.runIf(posix)('Codex hooks', () => {
     expect(await authorize(adapter(files, { argv: ['codex', '-p', 'work'] }), bash('ls'))).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
-  it('refuses required hooks it cannot load and plugin hooks of an unverifiable installation', async () => {
+  it('refuses required hooks it cannot load', async () => {
     const required = adapter({ '/etc/codex/requirements.toml': '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "prompt"\n' });
     expect(await required.loadPolicy(ctx())).toMatchObject({ error: expect.stringContaining('required hook') });
-    const plugin = adapter({ '/home/u/.codex/config.toml': '[plugins."tool@market"]\nenabled = true\n' });
-    expect(await plugin.loadPolicy(ctx())).toMatchObject({ error: expect.stringContaining('active installation') });
   });
 
   it('respects features.hooks and allow_managed_hooks_only', async () => {

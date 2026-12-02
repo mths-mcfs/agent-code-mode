@@ -44,6 +44,11 @@ export function memoryIo(opts: {
       return { isFile, isDirectory: !isFile, isSymlink: opts.links?.includes(p) ?? false, size };
     },
     listFiles: (d) => [...files.keys()].filter((p) => path.posix.dirname(p) === d).map((p) => path.posix.basename(p)),
+    listDir: (d) =>
+      [...files.keys(), ...dirs]
+        .filter((p) => p !== d && path.posix.dirname(p) === d)
+        .map((p) => ({ name: path.posix.basename(p), isDirectory: dirs.has(p) && !(opts.links?.includes(p) ?? false) })),
+    readBytes: (f) => (files.has(f) ? Buffer.from(files.get(f) ?? '', 'utf8') : undefined),
     parentArgv: () => opts.argv,
   };
 }
