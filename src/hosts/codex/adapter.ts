@@ -147,10 +147,13 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       if (turn === undefined) throw new ConfigError(`unknown Codex sandbox mode ${JSON.stringify(ctx.sandboxMode)}`);
       if (rank(turn) < rank(sandboxMode)) sandboxMode = turn;
       // A command-line flag may reach the session (the app-server applies a root `-c`) or not (it ignores a root `-s`), so
-      // the turn is compared with the wider of the modes with and without flags. Without sandbox_mode in the config files,
-      // Codex derives the mode from project trust (not resolved here).
+      // the turn is compared with the widest of the files' mode, the merged TOML mode (including `-c`, before `-s`), and
+      // the effective mode with all flags. Without sandbox_mode in the config files, Codex derives it from project trust.
       const files = loadCodexConfig(ctx.cwd, { ...io, parentArgv: () => ['codex'] });
-      const narrower = getPath(files.merged, ['sandbox_mode']) === undefined ? turn !== 'danger-full-access' : rank(turn) < Math.max(rank(files.sandboxMode), rank(config.sandboxMode));
+      const mergedSandbox = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === getPath(config.merged, ['sandbox_mode']));
+      const narrower = getPath(files.merged, ['sandbox_mode']) === undefined
+        ? turn !== 'danger-full-access'
+        : rank(turn) < Math.max(rank(files.sandboxMode), rank(config.sandboxMode), mergedSandbox === undefined ? -1 : rank(mergedSandbox));
       // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox may
       // also ask for approvals the config does not: the policy is unknown, so take the strictest. Flags only tighten the rest.
       approvalPolicy = narrower ? 'untrusted' : (APPROVALS_BY_PERMISSIVENESS.find((a) => a === config.approvalPolicy || a === files.approvalPolicy) ?? 'untrusted');

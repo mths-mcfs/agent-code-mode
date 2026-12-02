@@ -512,11 +512,12 @@ describe.runIf(posix)('sandbox mode × tool', () => {
     for (const argv of [['codex', 'exec'], ['codex', '--image', 'a.png', 'exec'], ['codex', '-s', 'read-only'], ['codex', '-c', 'sandbox_mode="read-only"']]) expect(await decide(unset, 'read-only', argv), argv.join(' ')).toMatchObject(strict);
     for (const argv of [['codex', '-s', 'workspace-write'], ['codex', '-s', 'read-only']]) expect(await decide(full, 'workspace-write', argv), argv.join(' ')).toMatchObject(strict);
     const ww = 'sandbox_mode = "workspace-write"\n';
-    // The app-server applies a root `-c`, so a turn narrower than the mode it widens the session to is narrowed too.
+    // The app-server applies a root `-c` and ignores a root `-s`, so a turn narrower than the mode `-c` widens to is narrowed even when `-s` is also given.
     for (const mode of ['workspace-write', 'read-only']) {
       const files = `approval_policy = "never"\nsandbox_mode = "${mode}"\n`;
       expect(await decide(files, mode), mode).toMatchObject({ approval: 'never' });
       expect(await decide(files, mode, ['codex', '-c', 'sandbox_mode="danger-full-access"', 'app-server']), `${mode} under a widening -c`).toMatchObject(strict);
+      expect(await decide(files, mode, ['codex', '-s', 'read-only', '-c', 'sandbox_mode="danger-full-access"', 'app-server']), `${mode} under -s and a widening -c`).toMatchObject(strict);
     }
     expect(await decide(`approval_policy = "untrusted"\n${ww}`, 'workspace-write', ['codex', '-a', 'never'])).toMatchObject(strict);
     expect(await decide({ '/home/u/.codex/p.config.toml': `approval_policy = "never"\n${ww}` }, 'workspace-write', ['codex', '-p', 'p'])).toMatchObject(strict);
