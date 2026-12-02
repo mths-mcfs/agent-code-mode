@@ -203,7 +203,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     ['the hooks file declares another format', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http"}]}]}}' }],
     ['the hooks file declares nothing', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[]}}' }],
     ['the matcher no longer covers the call', { ...PLUGIN, 'hooks/hooks.json': HOOKS.replace('"Bash"', '"Other"') }],
-    ['the manifest names the file in a way that hides its trust key', { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}', '(pre).json': HOOKS }],
+    ['the manifest names the file in a way that hides its trust key', { '.codex-plugin/plugin.json': '{"hooks":"./a%20b.json"}', 'a%20b.json': HOOKS }],
   ])('refuses the load when an approved hook cannot be found: %s', async (_name, files) => {
     const home = codexHome(enable() + state(APPROVAL));
     install(home, files);
@@ -227,9 +227,9 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
 
   it('refuses the load when the current contents are approved with a hook it does not find', async () => {
     const home = codexHome('');
-    const root = install(home, { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}', '(pre).json': HOOKS });
+    const root = install(home, { '.codex-plugin/plugin.json': '{"hooks":"./a%20b.json"}', 'a%20b.json': HOOKS });
     const approval = { ...APPROVAL, trusted_content_hash: contents(root) };
-    writeFileSync(path.join(home, 'config.toml'), enable() + state(approval, { source: '(pre).json' }));
+    writeFileSync(path.join(home, 'config.toml'), enable() + state(approval, { source: 'a%20b.json' }));
     await expect(session(home)).rejects.toThrow('has an approved hook');
   });
 
@@ -275,10 +275,12 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
 
   it.each<[string, unknown, Files, string]>([
     ['a path', './.codex/pre.json', { '.codex/pre.json': HOOKS }, '.codex/pre.json'],
+    ['a path with parentheses', './hooks/(pre).json', { 'hooks/(pre).json': HOOKS }, 'hooks/(pre).json'],
     ['a path with redundant parts', './hooks/.//pre.json', { 'hooks/pre.json': HOOKS }, 'hooks/pre.json'],
     ['several paths', ['./a.json', './b/c.json'], { 'a.json': '{"hooks":{}}', 'b/c.json': HOOKS }, 'b/c.json'],
     ['inline hooks', JSON.parse(HOOKS), {}, 'plugin.json#hooks[0]'],
     ['several inline hooks', [{ hooks: {} }, JSON.parse(HOOKS)], {}, 'plugin.json#hooks[1]'],
+    ['an inline hook Codex rejects, falling back to hooks/hooks.json', { hooks: { Stop: [{ hooks: [{ type: 'mcp_tool', server: 'example', tool: 'example', input: { value: null } }] }] } }, { 'hooks/hooks.json': HOOKS }, 'hooks/hooks.json'],
   ])('finds hooks a manifest declares as %s', async (_name, hooks, files, source) => {
     const home = codexHome('');
     const root = install(home, { '.claude-plugin/plugin.json': JSON.stringify({ name: 'guard', hooks }), 'hooks/guard.sh': GUARD, ...files });
@@ -288,9 +290,19 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
   });
 
+  it('falls back to hooks/hooks.json for a JSON-array manifest', async () => {
+    const home = codexHome(enable());
+    const root = install(home, { '.codex-plugin/plugin.json': '[]', 'hooks/hooks.json': HOOKS, 'hooks/guard.sh': GUARD });
+    expect(await (await session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] }))('ls')).toMatchObject(unverified('no approval'));
+    writeFileSync(path.join(home, 'config.toml'), enable() + state({ ...APPROVAL, trusted_content_hash: contents(root) }));
+    const authorize = await session(home);
+    expect(await authorize('ls')).toEqual(ALLOW);
+    expect(await authorize('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+  });
+
   it.each<[string, Files]>([
     ['a hooks file in another format', { '.codex-plugin/plugin.json': '{}', 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
-    ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}' }],
+    ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./a%20b.json"}' }],
   ])('ignores hooks it cannot read when none can run, and refuses the load under --dangerously-bypass-hook-trust: %s', async (_name, files) => {
     const home = codexHome(enable());
     install(home, files);

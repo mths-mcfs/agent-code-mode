@@ -144,7 +144,7 @@ function manifestPath(raw: string, platform: NodeJS.Platform): { readonly rel: s
   const parts = raw.slice(2).split(platform === 'win32' ? /[/\\]/ : '/');
   if (parts[0] === '' || parts.includes('..')) return 'ignored';
   const kept = parts.filter((s) => s !== '' && s !== '.');
-  return kept.every((s) => /^[A-Za-z0-9._ -]+$/.test(s)) ? { rel: kept.join('/') } : 'unknown';
+  return kept.every((s) => /^[A-Za-z0-9._ ()@+,-]+$/.test(s)) ? { rel: kept.join('/') } : 'unknown';
 }
 
 /** The manifest Codex reads (`find_plugin_manifest_path`): it stops at the first one, even when it cannot use it. */
@@ -161,7 +161,7 @@ function findManifest(io: ConfigIo, root: string): string | undefined {
 }
 
 /** The hooks Codex loads from an installation (`load_plugin_hooks`). */
-function hookSources(io: ConfigIo, id: string, root: string, isHooksFile: (doc: unknown) => boolean): PluginHookSource[] {
+function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[] {
   const out: PluginHookSource[] = [];
   const read = (file: string): unknown => {
     // Codex skips what is not a file, is not JSON or is not there.
@@ -183,9 +183,9 @@ function hookSources(io: ConfigIo, id: string, root: string, isHooksFile: (doc: 
   if (typeof schema === 'string' && schema.startsWith(AGENT_PLUGIN_SCHEMA)) return out;
   const file = findManifest(io, root);
   const manifest = file === undefined ? undefined : read(file);
-  // Without a valid manifest Codex loads nothing of the plugin.
-  if (file === undefined || !isObject(manifest)) return out;
-  const hooks = manifest['hooks'];
+  // Without a valid manifest Codex loads nothing of the plugin; serde also accepts a JSON array as the struct's fields.
+  if (file === undefined || (!isObject(manifest) && !Array.isArray(manifest))) return out;
+  const hooks = isObject(manifest) ? manifest['hooks'] : undefined;
   let entries: unknown[] = Array.isArray(hooks) ? hooks : [hooks];
   // Codex's parser also takes one hooks file written as the list of its two fields.
   const [description, events] = entries;
@@ -201,8 +201,8 @@ function hookSources(io: ConfigIo, id: string, root: string, isHooksFile: (doc: 
       else files.add(p.rel);
     }
   } else {
-    // Codex ignores the whole list when one entry is invalid. The entries stay here in case it is laxer than this check.
-    declared = entries.every(isHooksFile);
+    // Also read hooks/hooks.json: Codex falls back to it whenever serde rejects an inline hook (e.g. non-TOML MCP input
+    // or float timeout), and plugin.json#hooks[i] keys never collide with hooks/hooks.json.
     entries.forEach((entry, index) => add(`${id}:plugin.json#hooks[${index}]`, file, entry));
   }
   if (!declared) files.add(DEFAULT_HOOKS_FILE);
@@ -260,9 +260,8 @@ export function pluginContentHash(io: ConfigIo, root: string): string | undefine
  * Plugins whose hooks Codex may run: the enabled ones and the installed ones
  * the account may enable. An id Codex cannot parse is left out. Throws when an
  * enabled plugin is not installed or it is unclear which version is active.
- * `isHooksFile` tells whether Codex accepts a value as a hooks file.
  */
-export function candidatePlugins(config: CodexConfig, io: ConfigIo, isHooksFile: (doc: unknown) => boolean): CandidatePlugin[] {
+export function candidatePlugins(config: CodexConfig, io: ConfigIo): CandidatePlugin[] {
   const parsed = PluginsSchema.safeParse(config.merged['plugins'] ?? {});
   if (!parsed.success) throw new ConfigError('[plugins] must be a table of plugin tables');
   const configured = new Map(Object.entries(parsed.data).map(([id, p]) => [id, p.enabled !== false]));
@@ -293,7 +292,7 @@ export function candidatePlugins(config: CodexConfig, io: ConfigIo, isHooksFile:
         id,
         enabledByConfig,
         env: { PLUGIN_ROOT: root, CLAUDE_PLUGIN_ROOT: root, PLUGIN_DATA: data, CLAUDE_PLUGIN_DATA: data },
-        sources: hookSources(io, id, root, isHooksFile),
+        sources: hookSources(io, id, root),
         contentHash: () => pluginContentHash(io, root),
       });
     }

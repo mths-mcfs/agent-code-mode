@@ -115,13 +115,6 @@ const HooksFileSchema = z.strictObject({
   hooks: EventsSchema.default({ PreToolUse: [] }),
 });
 
-// `HookEventsToml`. Codex ignores the inline hooks of a plugin manifest when a group of any of these is invalid.
-const EVENTS = ['PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PermissionRequest', 'PostToolUse', 'PreCompact', 'PostCompact', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt'];
-const InlineHooksSchema = z.strictObject({
-  description: z.string().nullish(),
-  hooks: z.looseObject(Object.fromEntries(EVENTS.map((event) => [event, z.array(MatcherGroupSchema).optional()]))).optional(),
-});
-
 const HookStateSchema = z.looseObject({
   enabled: z.boolean().optional(),
   trusted_hash: z.string().optional(),
@@ -323,7 +316,7 @@ function appendGroups(out: HookHandler[], groups: readonly MatcherGroup[], sourc
 
 function appendPluginHooks(out: HookHandler[], states: HookStates, config: CodexConfig, io: ConfigIo): void {
   const declared = new Set<string>();
-  const plugins = candidatePlugins(config, io, (doc) => InlineHooksSchema.safeParse(doc).success);
+  const plugins = candidatePlugins(config, io);
   for (const plugin of plugins) {
     for (const s of plugin.sources) {
       const groups = EventsSchema.safeParse(s.events ?? {});
