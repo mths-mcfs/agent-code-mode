@@ -30,7 +30,8 @@
  * (its declaration or the plugin's contents changed) or that this server
  * cannot confirm (an approval without a content hash, a plugin the config
  * does not enable, `--dangerously-bypass-hook-trust` without an approval).
- * An approved plugin hook that can no longer be found fails the load.
+ * An approved plugin hook that can no longer be found fails the load, and so
+ * does an enabled plugin that is not installed.
  */
 
 import { createHash } from 'node:crypto';
@@ -112,6 +113,13 @@ const EventsSchema = z.looseObject({
 const HooksFileSchema = z.strictObject({
   description: z.string().optional(),
   hooks: EventsSchema.default({ PreToolUse: [] }),
+});
+
+// `HookEventsToml`. Codex ignores the inline hooks of a plugin manifest when a group of any of these is invalid.
+const EVENTS = ['PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PermissionRequest', 'PostToolUse', 'PreCompact', 'PostCompact', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt'];
+const InlineHooksSchema = z.strictObject({
+  description: z.string().nullish(),
+  hooks: z.looseObject(Object.fromEntries(EVENTS.map((event) => [event, z.array(MatcherGroupSchema).optional()]))).optional(),
 });
 
 const HookStateSchema = z.looseObject({
@@ -315,7 +323,7 @@ function appendGroups(out: HookHandler[], groups: readonly MatcherGroup[], sourc
 
 function appendPluginHooks(out: HookHandler[], states: HookStates, config: CodexConfig, io: ConfigIo): void {
   const declared = new Set<string>();
-  const plugins = candidatePlugins(config, io);
+  const plugins = candidatePlugins(config, io, (doc) => InlineHooksSchema.safeParse(doc).success);
   for (const plugin of plugins) {
     for (const s of plugin.sources) {
       const groups = EventsSchema.safeParse(s.events ?? {});

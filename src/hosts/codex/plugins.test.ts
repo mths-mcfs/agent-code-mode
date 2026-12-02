@@ -75,6 +75,9 @@ async function session(home: string, { argv = ['codex'], requirements = '' } = {
   return (command) => adapter.authorize(bash(command), ctx, policy, new AbortController().signal);
 }
 
+const hooksFile = (command: string): string => JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } });
+const inline = (command: string): string => `{"hooks":${hooksFile(command)}}`;
+
 const ALLOW = { kind: 'allow' };
 const unverified = (reason: string) => ({ kind: 'deny', source: 'unsupported-config', reason: expect.stringContaining(reason) });
 
@@ -87,11 +90,25 @@ describe('activeVersions', () => {
     ['one pre-release', ['1.0.0-beta.1'], ['1.0.0-beta.1']],
     ['names that are not semver, as text', ['abc', 'abd', '12ab'], ['abd']],
     ['semver mixed with other names', ['1.0.0', 'abc'], ['1.0.0', 'abc']],
-    ['several with a pre-release', ['1.0.0-beta.1', '1.0.0'], ['1.0.0-beta.1', '1.0.0']],
+    ['a release over its pre-releases', ['1.0.0-rc.1', '1.0.0', '1.0.0-zz'], ['1.0.0']],
+    ['a pre-release of a greater version', ['1.0.0', '1.1.0-alpha'], ['1.1.0-alpha']],
+    ['pre-release numbers by value', ['1.0.0-rc.9', '1.0.0-rc.10', '1.0.0-rc.2'], ['1.0.0-rc.10']],
+    ['pre-release text over numbers', ['1.0.0-rc.a', '1.0.0-rc.10'], ['1.0.0-rc.a']],
+    ['the longer pre-release', ['1.0.0-rc.1', '1.0.0-rc'], ['1.0.0-rc.1']],
+    ['build metadata, which the semver crate orders', ['1.0.0+9', '1.0.0+010', '1.0.0+10', '1.0.0'], ['1.0.0+010']],
+    ['numbers over 64 bits, which are not semver', ['18446744073709551616.0.0', '2.0.0'], ['18446744073709551616.0.0', '2.0.0']],
     ['leading zeros, which semver rejects', ['01.0.0', '1.0.0'], ['01.0.0', '1.0.0']],
   ])('%s', (_name, names, expected) => {
     expect(activeVersions(names)).toEqual(expected);
+    expect(activeVersions([...names].reverse())).toEqual([...expected].reverse());
   });
+});
+
+it('hashes paths with the separator of the platform', () => {
+  const root = install(codexHome(''), { 'hooks/hooks.json': '{}' });
+  rmSync(path.join(root, 'empty'), { recursive: true });
+  // SHA-256 of the entries "", "hooks" and "hooks\\hooks.json" as plugin_fingerprint.rs writes them.
+  expect(pluginContentHash({ ...nodeConfigIo(), platform: 'win32' }, root)).toBe('sha256:17901d819f5da42e69e2a7e0e90729827ac2ea3cefa7491095e9139d1e4563cb');
 });
 
 describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
@@ -103,10 +120,32 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(pluginContentHash(nodeConfigIo(), root)).toBeUndefined();
   });
 
-  it('allows calls when the enabled plugins have no hooks or are not installed', async () => {
-    const home = codexHome(enable() + enable('missing@example') + enable('not a plugin id'));
+  it('allows calls when the enabled plugins have no hooks, and refuses the load when one is not installed', async () => {
+    const home = codexHome(enable() + enable('not a plugin id') + enable('missing@example', false));
     install(home, { '.codex-plugin/plugin.json': '{"name":"guard"}' });
     expect(await (await session(home))('rm x')).toEqual(ALLOW);
+    writeFileSync(path.join(home, 'config.toml'), enable() + enable('missing@example'));
+    await expect(session(home)).rejects.toThrow(/"missing@example" is enabled.*the hooks of its active installation cannot be verified/);
+  });
+
+  it.each<[string, Files, string | undefined]>([
+    ['the first manifest', { '.codex-plugin/plugin.json': inline('exit 0'), '.claude-plugin/plugin.json': inline('exit 2') }, 'plugin.json#hooks[0]'],
+    ['the first manifest, which declares none', { '.codex-plugin/plugin.json': '{}', '.claude-plugin/plugin.json': inline('exit 2'), 'hooks/hooks.json': hooksFile('exit 0') }, 'hooks/hooks.json'],
+    ['the next manifest', { '.codex-plugin/note.txt': '', '.claude-plugin/plugin.json': inline('exit 0') }, 'plugin.json#hooks[0]'],
+    ['the manifest, not the default file', { '.codex-plugin/plugin.json': '{"hooks":"./a.json"}', 'a.json': hooksFile('exit 0'), 'hooks/hooks.json': hooksFile('exit 2') }, 'a.json'],
+    ['the default file when the inline hooks are invalid', { '.codex-plugin/plugin.json': '{"hooks":{"hooks":{"Stop":[{"hooks":[{"type":"http"}]}]}}}', 'hooks/hooks.json': hooksFile('exit 0') }, 'hooks/hooks.json'],
+    ['a hooks file written as a list', { '.codex-plugin/plugin.json': `{"hooks":["./a.json",${JSON.stringify(JSON.parse(hooksFile('exit 0')).hooks)}]}`, 'a.json': hooksFile('exit 2') }, 'plugin.json#hooks[0]'],
+    ['the default file when every path may leave the plugin', { '.codex-plugin/plugin.json': '{"hooks":["./../x.json","./a/../b.json"]}', 'b.json': hooksFile('exit 2'), 'hooks/hooks.json': hooksFile('exit 0') }, 'hooks/hooks.json'],
+    ['nothing without a manifest', { 'hooks/hooks.json': hooksFile('exit 2') }, undefined],
+    ['nothing when the first manifest is invalid', { '.codex-plugin/plugin.json': '{', '.claude-plugin/plugin.json': inline('exit 2') }, undefined],
+    ['nothing of an Agent Plugin', { 'plugin.json': '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"}', '.codex-plugin/plugin.json': inline('exit 2') }, undefined],
+  ])('reads the hooks Codex reads: %s', async (_name, files, source) => {
+    const home = codexHome('');
+    const root = install(home, files);
+    const hash = commandHookHash({ matcher: undefined, command: 'exit 0', timeoutSec: 600, async: false });
+    writeFileSync(path.join(home, 'config.toml'), enable() + (source === undefined ? '' : state({ trusted_hash: hash, trusted_content_hash: contents(root) }, { source })));
+    // Not finding the approved hook refuses the load, and under the bypass any other hook denies the call.
+    expect(await (await session(home, { argv: ['codex', '--dangerously-bypass-hook-trust'] }))('ls')).toEqual(ALLOW);
   });
 
   it('runs an approved hook, which allows one call and denies another', async () => {
@@ -123,7 +162,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     // Single quotes: the shell expands nothing. `$&` would be special in a replacement string.
     const command = `echo '${[...names, 'HOME'].map((n) => `\${${n}}`).join(' ')}' >&2; exit 2`;
     const home = codexHome('', 'home$&');
-    const root = install(home, { 'hooks/hooks.json': JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }) });
+    const root = install(home, { '.codex-plugin/plugin.json': '{}', 'hooks/hooks.json': JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }) });
     const hash = commandHookHash({ matcher: undefined, command, timeoutSec: 600, async: false });
     writeFileSync(path.join(home, 'config.toml'), enable() + state({ trusted_hash: hash, trusted_content_hash: contents(root) }));
     const data = path.join(home, 'plugins', 'data', 'guard-example');
@@ -158,17 +197,16 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     expect(await authorize('ls')).toMatchObject(unverified('contents of its plugin changed'));
   });
 
-  it.each<[string, Files | null]>([
-    ['the plugin is gone', null],
+  it.each<[string, Files]>([
     ['the hooks file is gone', { 'hooks/guard.sh': GUARD }],
     ['the hooks file is not JSON', { ...PLUGIN, 'hooks/hooks.json': '{' }],
     ['the hooks file declares another format', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http"}]}]}}' }],
     ['the hooks file declares nothing', { ...PLUGIN, 'hooks/hooks.json': '{"hooks":{"PreToolUse":[]}}' }],
     ['the matcher no longer covers the call', { ...PLUGIN, 'hooks/hooks.json': HOOKS.replace('"Bash"', '"Other"') }],
-    ['the manifest names the file in a way that hides its trust key', { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./pre.json"}', 'hooks/pre.json': HOOKS }],
+    ['the manifest names the file in a way that hides its trust key', { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}', '(pre).json': HOOKS }],
   ])('refuses the load when an approved hook cannot be found: %s', async (_name, files) => {
     const home = codexHome(enable() + state(APPROVAL));
-    if (files !== null) install(home, files);
+    install(home, files);
     await expect(session(home)).rejects.toThrow('"guard@example" has an approved hook');
     // Turning the hook off, or the plugin, lifts it.
     for (const config of [enable() + state({ ...APPROVAL, enabled: false }), enable(ID, false) + state(APPROVAL)]) {
@@ -189,9 +227,9 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
 
   it('refuses the load when the current contents are approved with a hook it does not find', async () => {
     const home = codexHome('');
-    const root = install(home, { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./pre.json"}', 'hooks/pre.json': HOOKS });
+    const root = install(home, { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}', '(pre).json': HOOKS });
     const approval = { ...APPROVAL, trusted_content_hash: contents(root) };
-    writeFileSync(path.join(home, 'config.toml'), enable() + state(approval, { source: 'hooks/pre.json' }));
+    writeFileSync(path.join(home, 'config.toml'), enable() + state(approval, { source: '(pre).json' }));
     await expect(session(home)).rejects.toThrow('has an approved hook');
   });
 
@@ -213,7 +251,9 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     // A link to a version is not a version.
     symlinkSync('10.0.0', path.join(home, 'plugins', 'cache', 'example', 'guard', 'latest'));
     expect(await (await session(home))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
-    install(home, PLUGIN, { version: '10.0.0-beta.1' });
+    install(home, { 'hooks/hooks.json': HOOKS }, { version: '10.0.0-rc.1' });
+    expect(await (await session(home))('rm x')).toMatchObject({ kind: 'deny', source: 'hook' });
+    install(home, PLUGIN, { version: 'abc' });
     await expect(session(home)).rejects.toThrow('unclear which installed version');
     install(home, { '.codex-plugin/plugin.json': '{"name":"guard"}' }, { version: 'local' });
     await expect(session(home)).rejects.toThrow('has an approved hook');
@@ -227,7 +267,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
     const home = codexHome(config + state(APPROVAL, { id }));
     install(home, PLUGIN, { id });
     // Versions that cannot be ordered do not refuse the load here.
-    install(home, PLUGIN, { id, version: '1.0.0-beta.1' });
+    install(home, PLUGIN, { id, version: 'abc' });
     expect(await (await session(home))('ls')).toMatchObject(expected);
     writeFileSync(path.join(home, 'config.toml'), config);
     expect(await (await session(home))('ls')).toEqual(ALLOW);
@@ -235,6 +275,7 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
 
   it.each<[string, unknown, Files, string]>([
     ['a path', './.codex/pre.json', { '.codex/pre.json': HOOKS }, '.codex/pre.json'],
+    ['a path with redundant parts', './hooks/.//pre.json', { 'hooks/pre.json': HOOKS }, 'hooks/pre.json'],
     ['several paths', ['./a.json', './b/c.json'], { 'a.json': '{"hooks":{}}', 'b/c.json': HOOKS }, 'b/c.json'],
     ['inline hooks', JSON.parse(HOOKS), {}, 'plugin.json#hooks[0]'],
     ['several inline hooks', [{ hooks: {} }, JSON.parse(HOOKS)], {}, 'plugin.json#hooks[1]'],
@@ -248,8 +289,8 @@ describe.runIf(process.platform !== 'win32')('Codex plugin hooks', () => {
   });
 
   it.each<[string, Files]>([
-    ['a hooks file in another format', { 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
-    ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./hooks/./hooks.json"}' }],
+    ['a hooks file in another format', { '.codex-plugin/plugin.json': '{}', 'hooks/hooks.json': '{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"https://example.com"}]}]}}' }],
+    ['a manifest path whose trust key is unknown', { '.codex-plugin/plugin.json': '{"hooks":"./(pre).json"}' }],
   ])('ignores hooks it cannot read when none can run, and refuses the load under --dangerously-bypass-hook-trust: %s', async (_name, files) => {
     const home = codexHome(enable());
     install(home, files);

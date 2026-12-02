@@ -3,15 +3,13 @@
  *
  * Reference: openai/codex rust-v0.172.0:
  * `core-plugin-common/src/{installed,plugin_id}.rs`, `core-plugins/src/{loader,manifest,remote}.rs`,
- * `hooks/src/engine/{discovery,plugin_trust,plugin_fingerprint}.rs`.
+ * `utils/plugins/src/plugin_namespace.rs`, `hooks/src/engine/{discovery,plugin_trust,plugin_fingerprint}.rs`.
  *
  * Codex runs the hooks of each enabled plugin's active installation: the
  * version folder of `<codex home>/plugins/cache/<marketplace>/<plugin>/`
- * that it picks, its manifest's `hooks` entries, or `hooks/hooks.json`. An
- * approval pins the declaration and the content hash of the whole
- * installation, so only a hook Codex itself listed for exactly these files
- * has one. This module therefore reads every place a plugin can declare
- * hooks (Codex reads one manifest), and the trust check discards the rest.
+ * that it picks, the `hooks` entries of the first manifest there, or
+ * `hooks/hooks.json` when that manifest declares none. An approval pins the
+ * declaration and the content hash of the installation.
  *
  * Enablement: a `[plugins."<id>"]` table enables a plugin unless it says
  * `enabled = false`. The plugins the account installed remotely, and whether
@@ -46,7 +44,10 @@ export interface CandidatePlugin {
   contentHash(): string | undefined;
 }
 
-const MANIFESTS = ['.codex-plugin/plugin.json', '.claude-plugin/plugin.json', '.cursor-plugin/plugin.json'];
+/** In Codex's order (`DISCOVERABLE_PLUGIN_MANIFEST_PATHS`). */
+const MANIFEST_DIRS = ['.codex-plugin', '.claude-plugin', '.cursor-plugin'];
+/** A root `plugin.json` with this `$schema` is an Agent Plugin, whose hooks Codex does not load. */
+const AGENT_PLUGIN_SCHEMA = 'https://agent-plugins.org/schemas/';
 const DEFAULT_HOOKS_FILE = 'hooks/hooks.json';
 
 // plugin_id.rs `validate_plugin_segment`.
@@ -54,10 +55,9 @@ const MARKETPLACE_NAME = /^[A-Za-z0-9_-]+$/;
 const PLUGIN_NAME = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
 // installed.rs `validate_plugin_version_segment`.
 const VERSION_NAME = /^[A-Za-z0-9._+-]+$/;
-/** Versions the Rust `semver` crate surely parses and orders by number. */
-const PLAIN_SEMVER = /^(0|[1-9]\d{0,15})\.(0|[1-9]\d{0,15})\.(0|[1-9]\d{0,15})$/;
-/** Versions it may parse (pre-release, build metadata, overflow). */
-const SEMVER_LIKE = /^\d+\.\d+\.\d+/;
+/** The versions the Rust `semver` crate parses, when the three numbers also fit in 64 bits. */
+const SEMVER =
+  /^((?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*))*))?(?:\+([\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*))?$/;
 
 /** Marketplaces of plugins installed through the account (`remote.rs`). */
 const REMOTE_MARKETPLACES = new Set([
@@ -79,28 +79,45 @@ function splitId(id: string): { plugin: string; marketplace: string } | undefine
   return PLUGIN_NAME.test(plugin) && MARKETPLACE_NAME.test(marketplace) ? { plugin, marketplace } : undefined;
 }
 
+/** The identifiers that order a version, then those of its build metadata. `~` puts a release after its pre-releases. */
+function parseSemver(version: string): { readonly main: string; readonly build: string } | undefined {
+  const [, numbers, pre = '~', build = ''] = SEMVER.exec(version) ?? [];
+  return numbers === undefined || numbers.split('.').some((n) => BigInt(n) >= 2n ** 64n) ? undefined : { main: `${numbers}.${pre}`, build };
+}
+
+/** The crate's order of dot-separated identifiers: numbers by value (`1` before `01`) and before text, then the longer list. */
+function compareIdentifiers(a: string, b: string): number {
+  const [xs, ys] = [a.split('.'), b.split('.')];
+  for (const [i, x] of xs.entries()) {
+    const y = ys[i];
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const isNumber = /^\d*$/.test(x);
+    if (isNumber !== /^\d*$/.test(y)) return isNumber ? -1 : 1;
+    if (!isNumber) return x > y ? 1 : -1;
+    return BigInt(x) === BigInt(y) ? x.length - y.length : BigInt(x) > BigInt(y) ? 1 : -1;
+  }
+  return xs.length - ys.length;
+}
+
 /**
  * The version folders Codex may load (`active_plugin_version`): "local" when
  * present, else the greatest. Codex compares two versions as semver when
  * both parse and as strings otherwise, which orders a mixed set
- * inconsistently: a set this function cannot order exactly is returned whole.
+ * inconsistently: such a set is returned whole.
  */
 export function activeVersions(names: readonly string[]): readonly string[] {
   const versions = names.filter((n) => VERSION_NAME.test(n) && n !== '.' && n !== '..');
   if (versions.includes('local')) return ['local'];
   if (versions.length < 2) return versions;
-  if (versions.every((v) => PLAIN_SEMVER.test(v))) {
-    const key = (v: string): bigint[] => v.split('.').map((x) => BigInt(x));
-    return [
-      versions.reduce((best, v) => {
-        const [a, b] = [key(v), key(best)];
-        for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return (a[i] ?? 0n) > (b[i] ?? 0n) ? v : best;
-        return best;
-      }),
-    ];
+  const semvers = versions.flatMap((name) => {
+    const key = parseSemver(name);
+    return key === undefined ? [] : [{ name, ...key }];
+  });
+  if (semvers.length === versions.length) {
+    return [semvers.reduce((best, v) => ((compareIdentifiers(v.main, best.main) || compareIdentifiers(v.build, best.build)) > 0 ? v : best)).name];
   }
-  if (versions.every((v) => !SEMVER_LIKE.test(v))) return [versions.reduce((best, v) => (v > best ? v : best))];
-  return versions;
+  return semvers.length === 0 ? [versions.reduce((best, v) => (v > best ? v : best))] : versions;
 }
 
 function parseJson(text: string | undefined): unknown {
@@ -118,17 +135,33 @@ const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typ
 /**
  * A manifest hooks path relative to the plugin root (`resolve_manifest_path`):
  * `./` followed by a path without `..` that stays under the root. Codex
- * ignores other paths ('ignored'). It normalizes the path before writing the
- * trust key, so a path that may change there has no known key ('unknown').
+ * ignores other paths ('ignored'). It drops empty and `.` components before
+ * writing the trust key. Other characters may change there, so a path with
+ * them has no known key ('unknown').
  */
-function manifestPath(raw: string): { readonly rel: string } | 'ignored' | 'unknown' {
+function manifestPath(raw: string, platform: NodeJS.Platform): { readonly rel: string } | 'ignored' | 'unknown' {
   if (!raw.startsWith('./')) return 'ignored';
-  const rel = raw.slice(2);
-  if (rel === '' || rel.startsWith('/') || rel.split('/').includes('..')) return 'ignored';
-  return rel.split('/').every((s) => s !== '.' && /^[A-Za-z0-9._ -]+$/.test(s)) ? { rel } : 'unknown';
+  const parts = raw.slice(2).split(platform === 'win32' ? /[/\\]/ : '/');
+  if (parts[0] === '' || parts.includes('..')) return 'ignored';
+  const kept = parts.filter((s) => s !== '' && s !== '.');
+  return kept.every((s) => /^[A-Za-z0-9._ -]+$/.test(s)) ? { rel: kept.join('/') } : 'unknown';
 }
 
-function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[] {
+/** The manifest Codex reads (`find_plugin_manifest_path`): it stops at the first one, even when it cannot use it. */
+function findManifest(io: ConfigIo, root: string): string | undefined {
+  for (const dir of MANIFEST_DIRS) {
+    const folder = io.entry(path.join(root, dir));
+    if (folder === undefined) continue;
+    if (folder.isSymlink || !folder.isDirectory) return undefined;
+    const file = path.join(root, dir, 'plugin.json');
+    const e = io.entry(file);
+    if (e !== undefined) return e.isFile && !e.isSymlink ? file : undefined;
+  }
+  return undefined;
+}
+
+/** The hooks Codex loads from an installation (`load_plugin_hooks`). */
+function hookSources(io: ConfigIo, id: string, root: string, isHooksFile: (doc: unknown) => boolean): PluginHookSource[] {
   const out: PluginHookSource[] = [];
   const read = (file: string): unknown => {
     // Codex skips what is not a file, is not JSON or is not there.
@@ -143,18 +176,36 @@ function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[]
   const add = (keySource: string, file: string, doc: unknown): void => {
     if (isObject(doc) && doc['hooks'] !== undefined) out.push({ keySource, file, events: doc['hooks'] });
   };
-  const files = new Set<string>([DEFAULT_HOOKS_FILE]);
-  for (const rel of MANIFESTS) {
-    const file = path.join(root, rel);
-    const manifest = read(file);
-    const hooks = isObject(manifest) ? manifest['hooks'] : undefined;
-    (Array.isArray(hooks) ? hooks : [hooks]).forEach((entry: unknown, index) => {
-      if (typeof entry !== 'string') return add(`${id}:plugin.json#hooks[${index}]`, file, entry);
-      const p = manifestPath(entry);
+  const agentFile = io.entry(path.join(root, 'plugin.json'));
+  if (agentFile !== undefined && (agentFile.isSymlink || !agentFile.isFile)) return out;
+  const agentManifest = read(path.join(root, 'plugin.json'));
+  const schema = isObject(agentManifest) ? agentManifest['$schema'] : undefined;
+  if (typeof schema === 'string' && schema.startsWith(AGENT_PLUGIN_SCHEMA)) return out;
+  const file = findManifest(io, root);
+  const manifest = file === undefined ? undefined : read(file);
+  // Without a valid manifest Codex loads nothing of the plugin.
+  if (file === undefined || !isObject(manifest)) return out;
+  const hooks = manifest['hooks'];
+  let entries: unknown[] = Array.isArray(hooks) ? hooks : [hooks];
+  // Codex's parser also takes one hooks file written as the list of its two fields.
+  const [description, events] = entries;
+  if (entries.length === 2 && (description === null || typeof description === 'string') && isObject(events)) entries = [{ description, hooks: events }];
+  const files = new Set<string>();
+  let declared = false;
+  if (entries.every((e) => typeof e === 'string')) {
+    for (const entry of entries) {
+      const p = manifestPath(entry, io.platform);
+      if (p === 'ignored') continue;
+      declared = true;
       if (p === 'unknown') out.push({ keySource: '', file, problem: `the trust key of its hooks path ${JSON.stringify(entry)} is unknown` });
-      else if (p !== 'ignored') files.add(p.rel);
-    });
+      else files.add(p.rel);
+    }
+  } else {
+    // Codex ignores the whole list when one entry is invalid. The entries stay here in case it is laxer than this check.
+    declared = entries.every(isHooksFile);
+    entries.forEach((entry, index) => add(`${id}:plugin.json#hooks[${index}]`, file, entry));
   }
+  if (!declared) files.add(DEFAULT_HOOKS_FILE);
   for (const rel of files) {
     const file = path.join(root, rel);
     add(`${id}:${rel}`, file, read(file));
@@ -164,8 +215,8 @@ function hookSources(io: ConfigIo, id: string, root: string): PluginHookSource[]
 
 /**
  * Codex's content hash of a plugin installation (`plugin_content_hash`):
- * SHA-256 over every entry's relative path and type, and each file's size
- * and bytes, in name order. Undefined where Codex fails: a symbolic link or
+ * SHA-256 over every entry's relative path, in the platform's form, and type,
+ * and each file's size and bytes, in name order. Undefined where Codex fails: a symbolic link or
  * other special file inside the installation.
  */
 export function pluginContentHash(io: ConfigIo, root: string): string | undefined {
@@ -182,7 +233,7 @@ export function pluginContentHash(io: ConfigIo, root: string): string | undefine
   while (pending.length > 0) {
     const rel = pending.pop() ?? '';
     if (rel !== '' && skipped(path.posix.basename(rel))) continue;
-    const name = Buffer.from(rel, 'utf8');
+    const name = Buffer.from(io.platform === 'win32' ? rel.replaceAll('/', '\\') : rel, 'utf8');
     hash.update(u64(name.length)).update(name);
     const full = rel === '' ? root : path.join(root, rel);
     const e = io.entry(full);
@@ -206,12 +257,12 @@ export function pluginContentHash(io: ConfigIo, root: string): string | undefine
 }
 
 /**
- * Plugins whose hooks Codex may run: the enabled ones, with no hooks when
- * not installed, and the installed ones the account may enable. An id Codex
- * cannot parse is left out. Throws when it is unclear which installed version
- * of an enabled plugin is active.
+ * Plugins whose hooks Codex may run: the enabled ones and the installed ones
+ * the account may enable. An id Codex cannot parse is left out. Throws when an
+ * enabled plugin is not installed or it is unclear which version is active.
+ * `isHooksFile` tells whether Codex accepts a value as a hooks file.
  */
-export function candidatePlugins(config: CodexConfig, io: ConfigIo): CandidatePlugin[] {
+export function candidatePlugins(config: CodexConfig, io: ConfigIo, isHooksFile: (doc: unknown) => boolean): CandidatePlugin[] {
   const parsed = PluginsSchema.safeParse(config.merged['plugins'] ?? {});
   if (!parsed.success) throw new ConfigError('[plugins] must be a table of plugin tables');
   const configured = new Map(Object.entries(parsed.data).map(([id, p]) => [id, p.enabled !== false]));
@@ -229,18 +280,20 @@ export function candidatePlugins(config: CodexConfig, io: ConfigIo): CandidatePl
     if (configured.get(id) === false && !REMOTE_MARKETPLACES.has(parts.marketplace)) continue;
     const base = path.join(cache, parts.marketplace, parts.plugin);
     const versions = activeVersions(io.listDir(base).flatMap((d) => (d.isDirectory ? [d.name] : [])));
+    if (enabledByConfig && versions.length === 0) {
+      throw new ConfigError(`plugin ${JSON.stringify(id)} is enabled, but it is not installed and the hooks of its active installation cannot be verified; install it or disable it to use this server`);
+    }
     if (enabledByConfig && versions.length > 1) {
       throw new ConfigError(`plugin ${JSON.stringify(id)} is enabled, but it is unclear which installed version Codex loads (${[...versions].sort().join(', ')}); remove the old ones or disable the plugin to use this server`);
     }
     const data = path.join(config.codexHome, 'plugins', 'data', `${parts.plugin}-${parts.marketplace}`);
-    if (enabledByConfig && versions.length === 0) out.push({ id, enabledByConfig, env: {}, sources: [], contentHash: () => undefined });
     for (const version of versions) {
       const root = path.join(base, version);
       out.push({
         id,
         enabledByConfig,
         env: { PLUGIN_ROOT: root, CLAUDE_PLUGIN_ROOT: root, PLUGIN_DATA: data, CLAUDE_PLUGIN_DATA: data },
-        sources: hookSources(io, id, root),
+        sources: hookSources(io, id, root, isHooksFile),
         contentHash: () => pluginContentHash(io, root),
       });
     }
