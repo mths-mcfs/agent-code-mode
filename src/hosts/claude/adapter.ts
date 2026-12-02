@@ -292,7 +292,8 @@ function exactRuleWords(analysis: BashAnalysis, glued: boolean): { words: NamedP
   for (const operand of [...program, ...args, ...analysis.redirects]) {
     if (operand.value === undefined || operand.glob || operand.tilde === 'unknown' || operand.assignment === true) return { why: `\`${operand.raw}\` is only known at run time` };
     const value = operand.tilde === 'literal' ? `./${operand.value}` : operand.value;
-    if (value.startsWith('-') && value.includes('/') && !value.includes('=')) return { why: `\`${operand.raw}\` may join an option to a path` };
+    const shortGlued = glued && /^-[^-]/.test(value);
+    if (!shortGlued && value.startsWith('-') && value.includes('/') && !value.includes('=')) return { why: `\`${operand.raw}\` may join an option to a path` };
     // Off Windows a backslash is part of a file name, which the path check would read as a separator.
     if (process.platform !== 'win32' && value.includes('\\')) return { why: `\`${operand.raw}\` holds a backslash, which is part of a file name here` };
     // The kernel follows a symlink before the `..` after it, which a path resolved by name cannot.
@@ -305,7 +306,7 @@ function exactRuleWords(analysis: BashAnalysis, glued: boolean): { words: NamedP
     const eq = value.indexOf('=');
     if (eq !== -1) paths.push(value.slice(eq + 1), ...value.slice(eq + 1).split(':').filter((piece) => piece !== ''));
     // A short option takes its argument glued on (`sort -o.env`), after any other short options (`-ro.env`).
-    if (glued && /^-[^-]/.test(value)) for (let i = 2; i < value.length; i++) paths.push(value.slice(i));
+    if (shortGlued) for (let i = 2; i < value.length; i++) paths.push(value.slice(i));
     words.push(...paths.map((p) => ({ path: p, mayWrite })));
   }
   return { words };
@@ -495,12 +496,13 @@ function errnoCode(err: unknown): unknown {
 
 async function realTarget(p: string): Promise<string | undefined> {
   const missing: string[] = [];
+  const absent = (e: unknown): boolean => errnoCode(e) === 'ENOENT' || errnoCode(e) === 'ENAMETOOLONG';
   for (let dir = p; ; ) {
     try {
       return path.posix.join(toPosixPath(await realpath(nativePath(dir))), ...missing);
     } catch (err) {
       // Only an absent name is a missing suffix: a dangling link (also ENOENT for `realpath`) or another error is unknown.
-      if (errnoCode(err) !== 'ENOENT' || (await lstat(nativePath(dir)).then(() => true, (e: unknown) => errnoCode(e) !== 'ENOENT'))) return undefined;
+      if (!absent(err) || (await lstat(nativePath(dir)).then(() => true, (e: unknown) => !absent(e)))) return undefined;
       const parent = path.posix.dirname(dir);
       if (parent === dir) return undefined;
       missing.unshift(path.posix.basename(dir));

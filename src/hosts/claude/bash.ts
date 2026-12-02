@@ -307,7 +307,8 @@ export class BashAnalyzer {
       if (base === 'rm' || base === 'rmdir') {
         // An unquoted run-time word may split into flags such as `-rf`.
         const recursive = operands.some((o) => (o.value === undefined ? !/^["']/.test(o.raw) : /^--r|^-[a-zA-Z]*[rR]/.test(o.value)));
-        const targets = operands.filter((o) => o.value === undefined || !o.value.startsWith('-'));
+        const endOfOptions = operands.findIndex((o) => o.value === '--');
+        const targets = operands.filter((o, i) => o.value === undefined || (endOfOptions !== -1 && i > endOfOptions) || !o.value.startsWith('-'));
         const parents = base === 'rmdir' && operands.some((o) => o.value !== undefined && (/^--p/.test(o.value) || /^-[a-z]*p/.test(o.value)));
         this.#removals.push({ command: base, recursive, parents, targets: targets.map((o) => (o.tilde === undefined ? o : { ...o, value: pathOf(o) })) });
       }

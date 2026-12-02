@@ -214,6 +214,7 @@ describe('Bash in bypassPermissions without a sandbox', () => {
         'sort -o.env a.txt': 'deny',
         'sort -ro.env a.txt': 'deny',
         'sed -f.env a.txt': 'deny',
+        'sed -fsecrets/apikey a.txt': 'deny',
         'sed -fsecrets/api=key a.txt': 'deny',
         'sort -o.claude/commands/x=y.md a.txt': 'deny',
         'sort -o .claude/x a.txt': 'deny',
@@ -230,6 +231,8 @@ describe('Bash in bypassPermissions without a sandbox', () => {
         'cat < notes.txt': 'allow',
         'sort -u notes.txt': 'allow',
         'grep -e.git notes.txt': 'allow',
+        'cut -d/ -f2 a.txt': 'allow',
+        'sort -oout/sorted a.txt': 'allow',
         'cat ~/notes/a.txt': 'ask',
         'cat a.txt | grep x': 'ask',
         'cat a.txt': 'allow',
@@ -252,6 +255,8 @@ describe('Bash in bypassPermissions without a sandbox', () => {
       expect(check(s, bash(command, s.project)), command).toBe('allow');
       expect(await authorize(s, bash(command, s.project)), command).toMatchObject({ kind: 'deny', reason: expect.stringContaining('through a symlink') });
     }
+    const longMsg = `git commit -m ${'a'.repeat(300)}`;
+    expect(await authorize(s, bash(longMsg, s.project)), 'long commit message').toMatchObject({ kind: 'allow' });
   });
 
   it('refuses removing a top-level directory written with a trailing slash, and a mounted drive', async () => {
@@ -260,11 +265,12 @@ describe('Bash in bypassPermissions without a sandbox', () => {
     critical.push('rm -rf /System/Volumes', 'rm -rf /System/Volumes/Data', 'rm -rf /run/media', 'rm -rf /run/media/', 'rm -rf /mnt/c/Users', 'rm -rf logs/*/', 'rm -rf cache/*/../../../project', 'rm -rf cache/[ab]/../..');
     critical.push('rm -rf /[e]tc', 'rm -rf /mnt/d[a]ta', 'rm -rf /media/alex/U[S]B', 'rm -rf /volumes/USB', 'rm -rf /VOLUMES/usb/build', 'rm -rf /system/volumes/data', 'rm --recurs /mnt/data');
     critical.push('rm -rf ../*', 'rm -rf ../lib/*', 'rmdir -p x/*', 'rm -rf cache/[ab]/../x', 'rm -rf ../[p]roject', 'rm -rf ../proj*', 'cd sub && rm -rf ./..', 'rm -rf */dist', 'rm -rf /*/bin');
+    critical.push('rm -rf -- -x/../../project', 'rmdir -- -x/..');
     for (const command of critical) expect(check(s, bash(command, s.project)), command).toBe('ask');
     const deep = ['rm -rf /Volumes/USB/proj/dist', 'rm -rf /mnt/data/proj/build', 'rm -rf /mnt/c/Users/me/proj/node_modules'];
     // Only a recursive removal or a trailing `*` glob of a drive asks, as in Claude Code.
     const files = ['rm /mnt/data/old.log', 'rm -f /media/example/cleanup-[0-9].log', 'rmdir /mnt/data/*'];
-    for (const command of [...files, 'rm -rf build/[ab]', 'rm -rf packages/*/dist', 'rm -rf /mnt/data/*/build', 'rm -rf ../tmp-[0-9]', 'rm *.log', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
+    for (const command of [...files, 'rm -rf build/[ab]', 'rm -rf packages/*/dist', 'rm -rf /mnt/data/*/build', 'rm -rf ../tmp-[0-9]', 'rm *.log', 'rm -rf -- -r', ...deep]) expect(check(s, bash(command, s.project)), command).toBe('allow');
     // Deep on a drive, an exact rule still approves the removal outside bypassPermissions.
     if (!posix) return;
     const exact = await setup({ user: { permissions: { allow: deep.map((c) => `Bash(${c})`), additionalDirectories: ['/Volumes/USB/proj', '/mnt/data/proj', '/mnt/c/Users/me/proj'] } }, mode: 'default' });
