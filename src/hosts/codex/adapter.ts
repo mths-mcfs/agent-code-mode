@@ -146,10 +146,11 @@ export class CodexHostAdapter implements HostAdapter<CodexPolicy> {
       const turn = SANDBOX_MODES_BY_PERMISSIVENESS.find((m) => m === ctx.sandboxMode);
       if (turn === undefined) throw new ConfigError(`unknown Codex sandbox mode ${JSON.stringify(ctx.sandboxMode)}`);
       if (rank(turn) < rank(sandboxMode)) sandboxMode = turn;
-      // Command-line flags may not reach the session (the app-server ignores a root `-s`), so its own settings are the
-      // config files'; without sandbox_mode there, Codex derives the mode from project trust (not resolved here).
+      // A command-line flag may reach the session (the app-server applies a root `-c`) or not (it ignores a root `-s`), so
+      // the turn is compared with the wider of the modes with and without flags. Without sandbox_mode in the config files,
+      // Codex derives the mode from project trust (not resolved here).
       const files = loadCodexConfig(ctx.cwd, { ...io, parentArgv: () => ['codex'] });
-      const narrower = getPath(files.merged, ['sandbox_mode']) === undefined ? turn !== 'danger-full-access' : rank(turn) < rank(files.sandboxMode);
+      const narrower = getPath(files.merged, ['sandbox_mode']) === undefined ? turn !== 'danger-full-access' : rank(turn) < Math.max(rank(files.sandboxMode), rank(config.sandboxMode));
       // Codex sends the turn's sandbox mode but not its approval policy, and a turn that narrows the sandbox may
       // also ask for approvals the config does not: the policy is unknown, so take the strictest. Flags only tighten the rest.
       approvalPolicy = narrower ? 'untrusted' : (APPROVALS_BY_PERMISSIVENESS.find((a) => a === config.approvalPolicy || a === files.approvalPolicy) ?? 'untrusted');
