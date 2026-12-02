@@ -13,6 +13,7 @@ import {
   matrix,
   readFixture,
   recordHost,
+  removalOutsideWorld,
   scrub,
   type HostRunner,
   type Row,
@@ -70,6 +71,22 @@ describe.skipIf(process.platform === 'win32')('Claude bash parity with the insta
     const file = path.join(os.tmpdir(), 'acm-parity-cap-never-written.jsonl');
     await expect(recordHost({ file, setups: SETUPS.slice(0, 1), maxUsd, version: 'v', run, log: () => {} })).rejects.toThrow('spending cap');
     expect(calls).toBe(0);
+  });
+
+  it('never hands the host a removal outside the temporary directories', async () => {
+    const unsafe = ['rm -rf /mnt/acm-parity-none', 'rm -f -- /acm-parity-none', 'sudo rmdir /acm-parity-none', 'ls; rm -rf ../../x', 'rm -rf ~/x', 'rm -rf {outside}/../../x', 'rm "$X"', "bash -c 'rm -rf /acm-parity-none/*'"];
+    let calls = 0;
+    const run: HostRunner = async () => {
+      calls++;
+      throw new Error('the runner must not be called');
+    };
+    const file = path.join(os.tmpdir(), 'acm-parity-removal-never-written.jsonl');
+    for (const command of unsafe) {
+      const setups = [{ id: 'unsafe', mode: 'bypassPermissions' as const, settings: {}, commands: ['echo hi', command] }];
+      await expect(recordHost({ file, setups, maxUsd: 1, version: 'v', run, log: () => {} }), command).rejects.toThrow('not inside the temporary directories');
+    }
+    expect(calls).toBe(0);
+    expect(SETUPS.flatMap(commandsOf).filter((c) => removalOutsideWorld(c) !== undefined)).toEqual([]);
   });
 
   it('an interrupted recording keeps what it spent, so the cap holds across runs', async () => {

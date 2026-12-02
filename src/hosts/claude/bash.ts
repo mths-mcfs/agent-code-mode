@@ -305,11 +305,12 @@ export class BashAnalyzer {
       if (CODE_EVALUATORS.has(base)) this.#uncertain.push(`\`${base}\` runs code that is only known at run time`);
       if (NAME_REBINDERS.has(base) && operands.length > 0) this.#uncertain.push(`\`${base}\` rebinds command names, so later commands cannot be matched by name`);
       if (base === 'rm' || base === 'rmdir') {
-        // An unquoted run-time word may split into flags such as `-rf`.
-        const recursive = operands.some((o) => (o.value === undefined ? !/^["']/.test(o.raw) : /^--r|^-[a-zA-Z]*[rR]/.test(o.value)));
         const endOfOptions = operands.findIndex((o) => o.value === '--');
+        const options = endOfOptions === -1 ? operands : operands.slice(0, endOfOptions);
+        // An unquoted run-time word may split into flags such as `-rf`, or after `--` into a glob of a whole directory.
+        const recursive = operands.some((o) => o.value === undefined && !/^["']/.test(o.raw)) || options.some((o) => /^--r|^-[a-zA-Z]*[rR]/.test(o.value ?? ''));
         const targets = operands.filter((o, i) => o.value === undefined || (endOfOptions !== -1 && i > endOfOptions) || !o.value.startsWith('-'));
-        const parents = base === 'rmdir' && operands.some((o) => o.value !== undefined && (/^--p/.test(o.value) || /^-[a-z]*p/.test(o.value)));
+        const parents = base === 'rmdir' && options.some((o) => /^--p|^-[a-z]*p/.test(o.value ?? ''));
         this.#removals.push({ command: base, recursive, parents, targets: targets.map((o) => (o.tilde === undefined ? o : { ...o, value: pathOf(o) })) });
       }
       if (SHELLS.has(base)) this.#shell(current, ctx);

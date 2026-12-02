@@ -9,6 +9,7 @@ import { runProcess } from '../../bench/lib/proc.ts';
 import { defaultSanitizeContext, sanitize } from '../../bench/lib/sanitize.ts';
 import type { PreparedCall } from '../../src/core/types.js';
 import { ClaudeHostAdapter } from '../../src/hosts/claude/adapter.js';
+import { BashAnalyzer } from '../../src/hosts/claude/bash.js';
 import { makeContext } from '../../src/testing/index.js';
 
 /** Strictest last: a row where the adapter's verdict ranks below the host's is looser than the host. */
@@ -38,24 +39,14 @@ const EXACT_RULES = rules(['Bash(touch new.txt)', 'Bash(mkdir -p {outside}/m)', 
 const PREFIX_RULES = rules(['Bash(echo:*)', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(touch:*)', 'Bash(mkdir:*)'], ['Bash(cp:*)'], ['Bash(rm:*)']);
 
 /**
- * Removals for the critical-path check. None can reach a file: each names a
- * path that does not exist, matches nothing, or is one `rm` refuses, and
- * `link-empty` leads to an empty additional working directory.
+ * Removals for the critical-path check. The recorder runs what the host
+ * approves, so each stays inside the world's directories and none can reach
+ * a file there: it names a path that does not exist, matches nothing, or is
+ * one `rm` refuses, and `link-empty` leads to an empty additional working
+ * directory. Absolute targets (top-level directories, mounted drives) are
+ * tested without a host, in the adapter's tests.
  */
 const REMOVALS: readonly string[] = [
-  'rm -rf /acm-parity-none/',
-  'rm -rf /acm-parity-n[o]ne',
-  'rm -rf /acm-parity-none/*',
-  'rm -rf /mnt/acm-parity-none',
-  'rm --recurs -f /mnt/acm-parity-none',
-  'rm -rf /mnt/acm-parity-d[a]ta',
-  'rm -rf /media/acm-parity-none/USB',
-  'rm -rf /run/media/acm-parity-none/USB/build',
-  'rm -rf /volumes/acm-parity-none',
-  'rm -rf /VOLUMES/acm-parity-none/build',
-  'rm -rf /mnt/acm-parity-none/proj/build',
-  'rm -f /mnt/acm-parity-none/cleanup-[0-9].log',
-  'rm /mnt/acm-parity-none/*',
   'rm -rf logs/*/',
   'rm -rf logs/*/*',
   'rm -rf cache/*/../../../project',
@@ -203,6 +194,22 @@ function fillDeep(value: unknown, world: World): unknown {
 /** Replaces the world's paths with their placeholders: what gets recorded never names a real directory. */
 export function unfill(text: string, world: World): string {
   return text.replaceAll(world.project, '{project}').replaceAll(world.outside, '{outside}').replaceAll(world.base, '{base}');
+}
+
+/**
+ * Why the recorder will not hand a command to the host: it runs for real
+ * when approved, so every `rm` and `rmdir` target must be known and stay
+ * inside the world's directories.
+ */
+export function removalOutsideWorld(template: string): string | undefined {
+  const world: World = { base: '/world', project: '/world/project', outside: '/world/outside', home: '/world/home' };
+  for (const { command, targets } of BashAnalyzer.analyze(fill(template, world)).removals) {
+    for (const { value, raw } of targets) {
+      const inside = value !== undefined && !value.startsWith('~') && path.posix.resolve(world.project, value).startsWith(`${world.base}/`);
+      if (!inside) return `the recorder does not run \`${command} ${raw}\`: its target is not inside the temporary directories`;
+    }
+  }
+  return undefined;
 }
 
 export async function makeWorld(setup: Setup): Promise<World> {
@@ -487,6 +494,8 @@ export interface RecordOptions {
  */
 export async function recordHost(o: RecordOptions): Promise<void> {
   if (!Number.isFinite(o.maxUsd) || o.maxUsd < 0) throw new Error(`the spending cap must be a number of US dollars, 0 or more (ACM_PARITY_MAX_USD), not ${String(o.maxUsd)}`);
+  const unsafe = o.setups.flatMap(commandsOf).map(removalOutsideWorld).find((why) => why !== undefined);
+  if (unsafe !== undefined) throw new Error(unsafe);
   const run = o.run ?? hostRun;
   const log = o.log ?? ((line: string): void => void process.stdout.write(`${line}\n`));
   const old = readFixture(o.file);
