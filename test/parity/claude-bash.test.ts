@@ -74,7 +74,7 @@ describe.skipIf(process.platform === 'win32')('Claude bash parity with the insta
   });
 
   it('never hands the host a removal outside the temporary directories', async () => {
-    const unsafe = ['rm -rf /mnt/acm-parity-none', 'rm -f -- /acm-parity-none', 'sudo rmdir /acm-parity-none', 'ls; rm -rf ../../x', 'rm -rf ~/x', 'rm -rf {outside}/../../x', 'rm "$X"', "bash -c 'rm -rf /acm-parity-none/*'"];
+    const unsafe = ['rm -rf /mnt/acm-parity-none', 'rm -f -- /acm-parity-none', 'sudo rmdir /acm-parity-none', 'ls; rm -rf ../../x', 'rm -rf ~/x', 'rm -rf {outside}/../../x', 'rm "$X"', 'cd / && rm -rf acm-parity-none', 'rm -rf /world/project', "bash -c 'rm -rf /acm-parity-none/*'"];
     let calls = 0;
     const run: HostRunner = async () => {
       calls++;

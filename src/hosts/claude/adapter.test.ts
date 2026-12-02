@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { Dispatcher } from '../../core/dispatcher.js';
 import type { Decision, PolicySnapshot, PreparedCall, SessionContext } from '../../core/types.js';
 import { MemoryToolRuntime, makeContext } from '../../testing/index.js';
@@ -238,6 +238,8 @@ describe('Bash in bypassPermissions without a sandbox', () => {
         'sort -uosolo notes.txt': 'allow',
         'sort --output=sorted.txt notes.txt': 'allow',
         'sort -to notes.txt': 'allow',
+        'sort -- -o notes.txt': 'allow',
+        'sort -o -- -o notes.txt': 'deny',
         'sort -o notes.txt a.txt': 'deny',
         'sort -onotes.txt a.txt': 'deny',
         'sort --output=notes.txt a.txt': 'deny',
@@ -267,6 +269,12 @@ describe('Bash in bypassPermissions without a sandbox', () => {
       expect(check(s, bash(command, s.project)), command).toBe('deny');
     }
     expect(check(s, bash('grep -e *.txt notes.txt', s.project))).toBe('ask');
+    vi.stubEnv('POSIXLY_CORRECT', '1');
+    try {
+      expect(check(s, bash('grep x -e internal.txt', s.project))).toBe('deny');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('applies a rule with no path to the files a command is known to read or write, not to the words of any command', async () => {

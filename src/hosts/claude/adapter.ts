@@ -347,9 +347,11 @@ function exactRuleWords(analysis: BashAnalysis, fileRules: boolean): { words: Na
   const readsArgs = programs.some((p) => READERS.has(p));
   const writesArgs = programs.some((p) => WRITERS.has(p));
   const outputOption = programs.map((p) => OUTPUT_OPTION.get(p)).find((o) => o !== undefined);
-  // `POSIXLY_CORRECT=1` before the command turns an `-e` after a file into a file.
-  const patterns = fileRules && name !== undefined && command.raw.startsWith(name.raw) ? searchPatterns(name.value ?? '', args) : new Set<Operand>();
+  // POSIXLY_CORRECT, set before the command or inherited by it, turns an `-e` after a file into a file.
+  const permutes = name !== undefined && command.raw.startsWith(name.raw) && process.env['POSIXLY_CORRECT'] === undefined;
+  const patterns = fileRules && permutes ? searchPatterns(name.value ?? '', args) : new Set<Operand>();
   let afterOutput = false;
+  let options = true;
   for (const operand of [...program, ...args, ...analysis.redirects]) {
     if (operand.value === undefined || operand.glob || operand.tilde === 'unknown' || operand.assignment === true) return { why: `\`${operand.raw}\` is only known at run time` };
     if (patterns.has(operand)) {
@@ -365,7 +367,8 @@ function exactRuleWords(analysis: BashAnalysis, fileRules: boolean): { words: Na
     // The kernel follows a symlink before the `..` after it, which a path resolved by name cannot.
     if (value.split(/[/=:]/).includes('..')) return { why: `\`${operand.raw}\` climbs with \`..\`, which a symlink before it can redirect` };
     const redirect = analysis.redirects.includes(operand);
-    const output = redirect ? undefined : outputOption?.exec(value)?.[0];
+    if (value === '--' && !afterOutput) options = false;
+    const output = redirect || !options ? undefined : outputOption?.exec(value)?.[0];
     const outputFile = output !== undefined || afterOutput;
     const mayWrite = redirect ? operand.input !== true : !reads || outputFile;
     const knownRead = redirect || readsArgs;

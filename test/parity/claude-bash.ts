@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -202,8 +203,12 @@ export function unfill(text: string, world: World): string {
  * inside the world's directories.
  */
 export function removalOutsideWorld(template: string): string | undefined {
-  const world: World = { base: '/world', project: '/world/project', outside: '/world/outside', home: '/world/home' };
-  for (const { command, targets } of BashAnalyzer.analyze(fill(template, world)).removals) {
+  // A base no template can spell, so an absolute target is inside it only through a placeholder.
+  const base = `/${randomUUID()}`;
+  const world: World = { base, project: `${base}/project`, outside: `${base}/outside`, home: `${base}/home` };
+  const { changesDirectory, removals } = BashAnalyzer.analyze(fill(template, world));
+  for (const { command, targets } of removals) {
+    if (changesDirectory) return `the recorder does not run \`${command}\` after a change of directory: its target is not inside the temporary directories for certain`;
     for (const { value, raw } of targets) {
       const inside = value !== undefined && !value.startsWith('~') && path.posix.resolve(world.project, value).startsWith(`${world.base}/`);
       if (!inside) return `the recorder does not run \`${command} ${raw}\`: its target is not inside the temporary directories`;
